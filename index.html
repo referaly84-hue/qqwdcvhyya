@@ -4497,7 +4497,8 @@ async function pgHome(app) {
       nextSeen.add(f.id);
       return true;
     })
-    .sort(sortUpcoming);
+    .sort(sortUpcoming)
+    .slice(0, 3);
 
   const last = leagueFx
     .filter(f => f.status === 'done')
@@ -21059,19 +21060,32 @@ async function pgNational(app, subTeam) {
     : (cur.stage === 'final' ? 'final' : 'extended');
   const activeList = activeStage === 'final' ? (cur.finalPlayers || []) : (cur.extendedPlayers || []);
   const activeIds = new Set(activeList.map(x => x.id));
+  const finalIds = new Set((cur.finalPlayers || []).map(x => x.id));
+  const addSourcePlayers = activeStage === 'final'
+    ? sortNationalList([...(cur.extendedPlayers || [])], 'pos', 'asc')
+    : allPlayers;
   const normNtSearch = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е').trim();
   const filterAddPlayers = (q) => {
     const tokens = normNtSearch(q).split(/\s+/).filter(Boolean);
-    if (!tokens.length) return allPlayers;
-    return allPlayers.filter(p => {
-      const clubStr = p.abroadClub ? `${p.abroadClub} ${p.abroadCountry || ''}` : teamName(p.teamId);
+    if (!tokens.length) return addSourcePlayers;
+    return addSourcePlayers.filter(p => {
+      const clubStr = p.abroadClub ? `${p.abroadClub} ${p.abroadCountry || ''}` : (p.teamName || teamName(p.teamId));
       const hay = normNtSearch(`${p.name || ''} ${clubStr || ''} ${p.pos || ''}`);
       return tokens.every(t => hay.includes(t));
     });
   };
   const renderAddPlayerOptions = (list) => {
-    if (!list.length) return '<option value="">— Игроки не найдены —</option>';
-    return list.slice(0, 400).map(p => `<option value="${p.id}">${activeIds.has(p.id) ? '✓ ' : ''}${p.abroadClub ? '🌍 ' : ''}[${e(p.pos)}] ${e(p.name)} — ${e(p.abroadClub ? `${p.abroadClub}${p.abroadCountry ? ' · ' + p.abroadCountry : ''}` : teamName(p.teamId))}${p.age != null ? ', ' + p.age + ' л.' : ''}${p.matches > 0 ? `, ${p.matches}м ${p.goals || 0}+${p.assists || 0}` : ''}${activeIds.has(p.id) ? ' (уже в списке)' : ''}</option>`).join('');
+    if (!list.length) {
+      return activeStage === 'final' && !(cur.extendedPlayers || []).length
+        ? '<option value="">— Сначала добавьте игроков в расширенный состав —</option>'
+        : '<option value="">— Игроки не найдены —</option>';
+    }
+    return list.slice(0, 400).map(p => {
+      const clubTitle = p.abroadClub
+        ? `${p.abroadClub}${p.abroadCountry ? ' · ' + p.abroadCountry : ''}`
+        : (p.teamName || teamName(p.teamId));
+      return `<option value="${p.id}">${activeIds.has(p.id) ? '✓ ' : ''}${(p.abroadClub || p.isAbroad) ? '🌍 ' : ''}[${e(p.pos)}] ${e(p.name)} — ${e(clubTitle)}${p.age != null ? ', ' + p.age + ' л.' : ''}${p.matches > 0 ? `, ${p.matches}м ${p.goals || 0}+${p.assists || 0}` : ''}${activeIds.has(p.id) ? ' (уже в списке)' : ''}</option>`;
+    }).join('');
   };
   const initFilteredAddPlayers = filterAddPlayers(NT_ADD_QUERY);
 
@@ -21079,9 +21093,9 @@ async function pgNational(app, subTeam) {
   const thSort = (k, label, alignLeft = false) =>
     `<th class="${alignLeft ? 'l' : ''}" data-nt-sort="${k}" style="cursor:pointer;user-select:none;white-space:nowrap" title="Сортировать">${label}${sortArrow(k)}</th>`;
 
-  const renderPlayersTable = (list, canEdit, interactiveSort = true) => {
+  const renderPlayersTable = (list, canEdit, interactiveSort = true, stageMode = activeStage) => {
     if (!list.length) {
-      return `<div class="empty">${activeStage === 'final' ? 'Итоговый список (кого вызвали) ещё не сформирован.' : 'Расширенный состав на ближайшую паузу ещё не опубликован.'}</div>`;
+      return `<div class="empty">${stageMode === 'final' ? 'Основной состав сборной ещё не сформирован (переведите игроков из расширенного состава).' : 'Расширенный состав на ближайшую паузу ещё не опубликован.'}</div>`;
     }
     const sortedList = sortNationalList(list, NT_SORT, NT_SORT_DIR);
     return `<div class="scroll-hint"><span>👉 Прокручивайте состав вправо</span></div><div class="wrap"><table class="nt-table">
@@ -21097,7 +21111,7 @@ async function pgNational(app, subTeam) {
           <td>${p.goals || 0}</td>
           <td>${p.assists || 0}</td>
           <td>${Number(p.avgRating || p.rating || 0) > 0 ? `<span class="tag sm" style="background:#f0fdf4;color:#15803d;border-color:#86efac">★ ${Number(p.avgRating || p.rating).toFixed(2)}</span>` : '<span class="muted">—</span>'}</td>
-          ${canEdit ? `<td><button class="btn alt sm" data-nt-rem="${p.id}">Убрать</button></td>` : ''}
+          ${canEdit ? `<td><div class="row" style="gap:6px;flex-wrap:nowrap;justify-content:flex-end">${stageMode === 'extended' ? (finalIds.has(p.id) ? '<span class="tag sm" style="background:#dcfce7;color:#15803d;border-color:#86efac;font-weight:700;white-space:nowrap">✓ В основном</span>' : `<button class="btn sm" data-nt-to-final="${p.id}" title="Быстро перевести игрока в основной состав">+ В основной</button>`) : ''}<button class="btn alt sm" data-nt-rem="${p.id}">Убрать</button></div></td>` : ''}
         </tr>`).join('')}
       </tbody>
     </table></div>`;
@@ -21165,11 +21179,11 @@ async function pgNational(app, subTeam) {
         <div class="row sp" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
           <div>
             <h3 style="margin:0">${e(cur.title)}</h3>
-            <div class="small muted">${activeStage === 'final' ? 'Кого вызвали (итоговый состав, 25 игроков)' : 'Расширенный состав (40 игроков)'} · Вызвано: ${activeList.length}${isU21 ? ' · Возрастной лимит: до 21 года' : ''}</div>
+            <div class="small muted">${activeStage === 'final' ? `Основной состав (25 игроков, попадают в сборную) · В составе: ${activeList.length}` : `Расширенный состав (40 кандидатов) · В списке: ${activeList.length} · В основном составе: ${(cur.finalPlayers || []).length}`}${isU21 ? ' · Возрастной лимит: до 21 года' : ''}</div>
           </div>
           <div class="row" style="gap:6px;flex-wrap:wrap">
             <button class="btn ${activeStage === 'extended' ? '' : 'alt'} sm" data-nt-stage="extended">Расширенный состав (${(cur.extendedPlayers || []).length})</button>
-            <button class="btn ${activeStage === 'final' ? '' : 'alt'} sm" data-nt-stage="final">Кого вызвали (${(cur.finalPlayers || []).length})</button>
+            <button class="btn ${activeStage === 'final' ? '' : 'alt'} sm" data-nt-stage="final">Основной состав (${(cur.finalPlayers || []).length})</button>
             ${isAdmin ? `<button type="button" class="btn sm" id="nt_pub_active" style="background:#0284c7;color:#fff" ${activeList.length ? '' : 'disabled'} title="Отправить открытый сейчас состав в Telegram">📢 Опубликовать в ТГ</button>` : ''}
           </div>
         </div>
@@ -21195,7 +21209,7 @@ async function pgNational(app, subTeam) {
         <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">
           <input id="nt_title" value="${e(cur.title)}" placeholder="Название паузы (например: Ноябрьский сбор 2026)" style="flex:1;min-width:240px">
           <button class="btn" id="nt_gen_ext">Сформировать расширенный (40) ИИ</button>
-          <button class="btn" id="nt_gen_fin">Сформировать итоговый (25) ИИ</button>
+          <button class="btn" id="nt_gen_fin">Сформировать основной (25) ИИ</button>
           <button class="btn alt" id="nt_arch_btn">В архив</button>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;padding:10px 12px;background:rgba(2,132,199,0.08);border:1px solid rgba(2,132,199,0.28);border-radius:8px">
@@ -21206,19 +21220,19 @@ async function pgNational(app, subTeam) {
             <option value="bot_all"${NT_PUB_TARGET === 'bot_all' ? ' selected' : ''}>Всем пользователям в бот</option>
           </select>
           <button type="button" class="btn sm" id="nt_pub_ext" style="background:#0284c7;color:#fff" ${(cur.extendedPlayers || []).length ? '' : 'disabled'}>Расширенный (${(cur.extendedPlayers || []).length})</button>
-          <button type="button" class="btn sm" id="nt_pub_fin" style="background:#0284c7;color:#fff" ${(cur.finalPlayers || []).length ? '' : 'disabled'}>Кого вызвали (${(cur.finalPlayers || []).length})</button>
+          <button type="button" class="btn sm" id="nt_pub_fin" style="background:#0284c7;color:#fff" ${(cur.finalPlayers || []).length ? '' : 'disabled'}>Основной (${(cur.finalPlayers || []).length})</button>
           <button type="button" class="btn alt sm" id="nt_pub_both" ${((cur.extendedPlayers || []).length && (cur.finalPlayers || []).length) ? '' : 'disabled'}>Оба состава сразу</button>
           ${cur.lastPublishedTelegram?.at ? `<span class="small muted" style="margin-left:auto">Опубликовано: ${e(new Date(cur.lastPublishedTelegram.at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }))} МСК</span>` : ''}
         </div>
         <div style="margin-bottom:12px">
           <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:4px">
-            <input id="nt_add_search" type="search" value="${e(NT_ADD_QUERY)}" placeholder="🔍 Поиск футболиста по ФИО (или клубу)..." autocomplete="off" style="flex:1;min-width:220px">
+            <input id="nt_add_search" type="search" value="${e(NT_ADD_QUERY)}" placeholder="${activeStage === 'final' ? '🔍 Поиск игрока из расширенного состава...' : '🔍 Поиск футболиста по ФИО (или клубу)...'}" autocomplete="off" style="flex:1;min-width:220px">
             <select id="nt_add_pid" style="flex:1.4;min-width:260px">
               ${renderAddPlayerOptions(initFilteredAddPlayers)}
             </select>
-            <button class="btn alt" id="nt_add_btn" ${initFilteredAddPlayers.length ? '' : 'disabled'}>Добавить в ${activeStage === 'final' ? 'кого вызвали' : 'расширенный состав'}</button>
+            <button class="btn alt" id="nt_add_btn" ${initFilteredAddPlayers.length ? '' : 'disabled'}>Добавить в ${activeStage === 'final' ? 'основной состав' : 'расширенный состав'}</button>
           </div>
-          <div id="nt_add_count" class="small muted">${NT_ADD_QUERY.trim() ? `Найдено: ${initFilteredAddPlayers.length} из ${allPlayers.length}${initFilteredAddPlayers.length > 400 ? ' (показаны первые 400 — уточните ФИО)' : ''}` : `Доступно игроков: ${allPlayers.length}${allPlayers.length > 400 ? ' (в списке первые 400 — введите ФИО для поиска по всем)' : ''}`}</div>
+          <div id="nt_add_count" class="small muted">${activeStage === 'final' ? (addSourcePlayers.length ? `Из расширенного состава: ${initFilteredAddPlayers.length} из ${addSourcePlayers.length}` : 'В основной состав можно добавить только игроков из расширенного состава') : (NT_ADD_QUERY.trim() ? `Найдено: ${initFilteredAddPlayers.length} из ${addSourcePlayers.length}${initFilteredAddPlayers.length > 400 ? ' (показаны первые 400 — уточните ФИО)' : ''}` : `Доступно игроков: ${addSourcePlayers.length}${addSourcePlayers.length > 400 ? ' (в списке первые 400 — введите ФИО для поиска по всем)' : ''}`)}</div>
         </div>
         <div style="margin-bottom:6px;font-size:12px;color:var(--muted)">
           ℹ️ <b>Товарищеские матчи ${isU21 ? 'сборной U21' : 'сборной'}:</b> выберите соперника, игровое время в окне ФИФА и настоящее время матча (МСК)
@@ -21235,15 +21249,14 @@ async function pgNational(app, subTeam) {
       </div>` : ''}`;
   } else {
     body = archive.length ? archive.map(a => {
-      const hasFinal = !!(a.finalPlayers && a.finalPlayers.length);
-      const list = hasFinal ? a.finalPlayers : (a.extendedPlayers || []);
+      const list = Array.isArray(a.finalPlayers) ? a.finalPlayers : [];
       return `<div class="panel">
         <div class="row sp" style="margin-bottom:10px">
           <b>${e(a.title)}</b>
           <span class="small muted">Архив · ${e(a.archivedAt || '')} · Игроков: ${list.length}</span>
         </div>
         ${renderMatches(a.matches)}
-        <div style="margin-top:10px">${renderPlayersTable(list, false, false)}</div>
+        <div style="margin-top:10px">${renderPlayersTable(list, false, false, 'final')}</div>
       </div>`;
     }).join('') : '<div class="panel"><div class="empty">Архив сборов пуст.</div></div>';
   }
@@ -21277,6 +21290,13 @@ async function pgNational(app, subTeam) {
   const bindSquadTable = () => {
     app.querySelectorAll('#nt_squad_table_wrap [data-nt-sort]').forEach(el => {
       el.onclick = () => applySort(el.dataset.ntSort);
+    });
+    app.querySelectorAll('#nt_squad_table_wrap [data-nt-to-final]').forEach(b => {
+      b.onclick = async () => {
+        NT_VIEW_STAGE = 'extended';
+        const r = await act(() => api('/admin/national/squad', { team: NT_TEAM, action: 'add', stage: 'final', pid: b.dataset.ntToFinal }), 'Игрок добавлен в основной состав');
+        if (r) pgNational(app);
+      };
     });
     app.querySelectorAll('#nt_squad_table_wrap [data-nt-rem]').forEach(b => {
       b.onclick = async () => {
@@ -21333,7 +21353,7 @@ async function pgNational(app, subTeam) {
   };
   if ($('#nt_gen_fin')) $('#nt_gen_fin').onclick = async () => {
     NT_VIEW_STAGE = 'final';
-    const r = await act(() => api('/admin/national/generate', { team: NT_TEAM, stage: 'final', title: $('#nt_title').value }), 'Итоговый состав (25) сформирован');
+    const r = await act(() => api('/admin/national/generate', { team: NT_TEAM, stage: 'final', title: $('#nt_title').value }), 'Основной состав (25) сформирован');
     if (r) pgNational(app);
   };
   if ($('#nt_pub_target')) $('#nt_pub_target').onchange = (ev) => {
@@ -21385,9 +21405,13 @@ async function pgNational(app, subTeam) {
       }
       if (addBtnEl) addBtnEl.disabled = !matched.length;
       if (countEl) {
-        countEl.textContent = NT_ADD_QUERY.trim()
-          ? `Найдено: ${matched.length} из ${allPlayers.length}${matched.length > 400 ? ' (показаны первые 400 — уточните ФИО)' : ''}`
-          : `Доступно игроков: ${allPlayers.length}${allPlayers.length > 400 ? ' (в списке первые 400 — введите ФИО для поиска по всем)' : ''}`;
+        countEl.textContent = activeStage === 'final'
+          ? (addSourcePlayers.length
+              ? `Из расширенного состава: ${matched.length} из ${addSourcePlayers.length}`
+              : 'В основной состав можно добавить только игроков из расширенного состава')
+          : (NT_ADD_QUERY.trim()
+              ? `Найдено: ${matched.length} из ${addSourcePlayers.length}${matched.length > 400 ? ' (показаны первые 400 — уточните ФИО)' : ''}`
+              : `Доступно игроков: ${addSourcePlayers.length}${addSourcePlayers.length > 400 ? ' (в списке первые 400 — введите ФИО для поиска по всем)' : ''}`);
       }
     };
   }

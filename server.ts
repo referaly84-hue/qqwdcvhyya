@@ -9501,9 +9501,9 @@ function rosterOf(tid) {
   return db.players.filter((p) => p.teamId === tid);
 }
 /* ───────── Сборная России / U21 как соперник в товарищеских матчах ─────────
-   Виртуальные «клубы» tm_nt_main / tm_nt_u21 не имеют собственных игроков: их состав — это вызванные
-   в сборную игроки клубов (nt.current.final, а если финальный список пуст — расширенный).
-   Пока игрок вызван (даты паузы, где у сборной есть матчи), он недоступен своему клубу
+   Виртуальные «клубы» tm_nt_main / tm_nt_u21 не имеют собственных игроков: их состав — это игроки,
+   попавшие в основной состав сборной (nt.current.final, но не расширенный список).
+   Пока игрок вызван в основной состав (даты паузы, где у сборной есть матчи), он недоступен своему клубу
    во ВСЕХ матчах (в т.ч. товарищеских с другими клубами и со сборной) и играет только за сборную. */
 var NT_TID = { main: "tm_nt_main", u21: "tm_nt_u21" };
 function ntTypeOfTid(tid) {
@@ -9616,9 +9616,7 @@ function ntCurrent(type) {
 }
 function ntActiveIds(type) {
   const c = ntCurrent(type) || {};
-  const fin = Array.isArray(c.final) ? c.final : [];
-  const ext = Array.isArray(c.extended) ? c.extended : [];
-  return fin.length ? fin : ext;
+  return Array.isArray(c.final) ? c.final : [];
 }
 function ntBreakOf(date) {
   if (!date) return null;
@@ -9858,47 +9856,59 @@ function ensurePresetForeignNationalTeams() {
 function ensureRussiaNationalSquadForSim(ntType: "main" | "u21") {
   const nt = ensureNationalTeam(ntType);
   if (ntActiveIds(ntType).length >= 15) return false;
+  const existingExt = Array.isArray(nt.current.extended) ? nt.current.extended.filter((id: string) => !!player(id)) : [];
   let pool2 = (db.players || []).filter((p) => isRussianNationalEligible(p, ntType) && !p.foreignNational);
   if (ntType === "u21") {
     const senior = ensureNationalTeam("main");
-    const seniorSet = new Set(senior.current?.final || senior.current?.extended || []);
+    const seniorSet = new Set(senior.current?.final || []);
     const withoutSenior = pool2.filter((p) => !seniorSet.has(p.id));
     if (withoutSenior.length >= 23) pool2 = withoutSenior;
   }
-  const scored = pool2
-    .map((p) => ({ p, st: getPlayerNationalStats(p) }))
-    .sort((a, b) => ((b.st.avgRating || 6.5) * 10 + (b.st.goals || 0) * 2 + (b.st.matches || 0)) - ((a.st.avgRating || 6.5) * 10 + (a.st.goals || 0) * 2 + (a.st.matches || 0)));
-  const chosen: string[] = [];
-  const have = new Set<string>();
-  const quotas = [
-    { poses: new Set(["ВР"]), min: 3 },
-    { poses: new Set(["ЦЗ", "ЛЗ", "ПЗ", "ЛФЗ", "ПФЗ"]), min: 8 },
-    { poses: new Set(["ОП", "ЦП", "ПП", "ЛП", "АП"]), min: 8 },
-    { poses: new Set(["ЦФ", "ПВ", "ЛВ", "СТ"]), min: 4 }
-  ];
-  for (const q of quotas) {
-    let taken = 0;
-    for (const item of scored) {
-      if (taken >= q.min) break;
-      if (!have.has(item.p.id) && q.poses.has(String(item.p.pos || ""))) {
-        chosen.push(item.p.id);
-        have.add(item.p.id);
-        taken++;
+  const selectBest = (candidatesPool: any[], limit: number) => {
+    const scored = candidatesPool
+      .map((p) => ({ p, st: getPlayerNationalStats(p) }))
+      .sort((a, b) => ((b.st.avgRating || 6.5) * 10 + (b.st.goals || 0) * 2 + (b.st.matches || 0)) - ((a.st.avgRating || 6.5) * 10 + (a.st.goals || 0) * 2 + (a.st.matches || 0)));
+    const chosen: string[] = [];
+    const have = new Set<string>();
+    const quotas = [
+      { poses: new Set(["ВР"]), min: 3 },
+      { poses: new Set(["ЦЗ", "ЛЗ", "ПЗ", "ЛФЗ", "ПФЗ"]), min: 8 },
+      { poses: new Set(["ОП", "ЦП", "ПП", "ЛП", "АП"]), min: 8 },
+      { poses: new Set(["ЦФ", "ПВ", "ЛВ", "СТ"]), min: 4 }
+    ];
+    for (const q of quotas) {
+      let taken = 0;
+      for (const item of scored) {
+        if (taken >= q.min || chosen.length >= limit) break;
+        if (!have.has(item.p.id) && q.poses.has(String(item.p.pos || ""))) {
+          chosen.push(item.p.id);
+          have.add(item.p.id);
+          taken++;
+        }
       }
     }
-  }
-  for (const item of scored) {
-    if (chosen.length >= 25) break;
-    if (!have.has(item.p.id)) {
-      chosen.push(item.p.id);
-      have.add(item.p.id);
+    for (const item of scored) {
+      if (chosen.length >= limit) break;
+      if (!have.has(item.p.id)) {
+        chosen.push(item.p.id);
+        have.add(item.p.id);
+      }
     }
+    return chosen;
+  };
+  if (existingExt.length >= 15) {
+    const extSet = new Set(existingExt);
+    const extPool = pool2.filter((p) => extSet.has(p.id));
+    const finalChosen = selectBest(extPool.length >= 15 ? extPool : existingExt.map(player).filter(Boolean), 25);
+    if (!finalChosen.length) return false;
+    nt.current.final = finalChosen;
+    return true;
   }
-  if (!chosen.length) return false;
-  nt.current.extended = chosen.slice();
-  if (nt.current.stage === "final" && (!Array.isArray(nt.current.final) || nt.current.final.length < 15)) {
-    nt.current.final = chosen.slice(0, 25);
-  }
+  const extChosen = selectBest(pool2, 40);
+  if (!extChosen.length) return false;
+  nt.current.extended = extChosen.slice();
+  const extSet = new Set(extChosen);
+  nt.current.final = selectBest(pool2.filter((p) => extSet.has(p.id)), 25);
   return true;
 }
 function findLinkedNationalMatchByFixture(f: any): { tt: "main" | "u21"; nt: any; m: any } | null {
@@ -32297,7 +32307,6 @@ function enrichNationalBreak(brk, teamType: "main" | "u21" = "main") {
   const { playerProposals, opponentProposals } = getNationalProposals(brk);
   const calledExt = new Set(brk.extended || []);
   const calledFin = new Set(brk.final || []);
-  const activeStageSet = brk.stage === "final" ? calledFin : calledExt;
   const enrichedPlayerProposals = playerProposals.map((pr) => {
     const p = player(pr.pid);
     const st = p ? getPlayerNationalStats(p) : null;
@@ -32318,7 +32327,7 @@ function enrichNationalBreak(brk, teamType: "main" | "u21" = "main") {
       rating: st ? st.avgRating : 0,
       inExtended: calledExt.has(pr.pid),
       inFinal: calledFin.has(pr.pid),
-      inActiveSquad: activeStageSet.has(pr.pid)
+      inActiveSquad: calledFin.has(pr.pid)
     };
   }).sort((a, b) => b.votes - a.votes || (b.avgRating || 0) - (a.avgRating || 0) || (b.matches || 0) - (a.matches || 0) || (NATIONAL_POS_ORDER[a.pos] ?? 99) - (NATIONAL_POS_ORDER[b.pos] ?? 99));
   const enrichedOpponentProposals = [...opponentProposals].sort((a, b) => b.votes - a.votes);
@@ -32356,16 +32365,22 @@ app.post("/api/admin/national/generate", admin, async (req, res) => {
   let pool2 = db.players.filter((p) => isRussianNationalEligible(p, teamType));
   if (teamType === "u21") {
     const senior = ensureNationalTeam("main");
-    if (senior.current?.stage === "final" && Array.isArray(senior.current.final) && senior.current.final.length) {
+    if (Array.isArray(senior.current?.final) && senior.current.final.length) {
       const seniorSet = new Set(senior.current.final);
       const withoutSenior = pool2.filter((p) => !seniorSet.has(p.id));
       if (withoutSenior.length >= count) pool2 = withoutSenior;
     }
   }
-  if (stage === "final" && nt.current.extended?.length >= 25) {
-    const extSet = new Set(nt.current.extended);
-    const narrowed = pool2.filter((p) => extSet.has(p.id));
-    if (narrowed.length >= 20) pool2 = narrowed;
+  if (stage === "final") {
+    const extIds = Array.isArray(nt.current.extended) ? nt.current.extended : [];
+    if (!extIds.length) {
+      return fail(res, "Сначала сформируйте расширенный состав — в основной состав попадают только игроки из расширенного состава.");
+    }
+    const extSet = new Set(extIds);
+    pool2 = pool2.filter((p) => extSet.has(p.id));
+    if (!pool2.length) {
+      return fail(res, "В расширенном составе нет подходящих игроков для формирования основного состава.");
+    }
   }
   const { votesMap, notesByPid, aiInstructionSuffix } = buildNationalProposalAiLines(nt.current);
   const statsByPid = new Map<string, ReturnType<typeof getPlayerNationalStats>>();
@@ -32484,6 +32499,10 @@ app.post("/api/admin/national/generate", admin, async (req, res) => {
   }
   nt.current.stage = stage;
   nt.current[stage] = chosenIds;
+  if (stage === "extended" && Array.isArray(nt.current.final)) {
+    const chosenSet = new Set(chosenIds);
+    nt.current.final = nt.current.final.filter((id) => chosenSet.has(id));
+  }
   if (stage === "final") {
     nt.current.finalReasons = {};
   }
@@ -32506,9 +32525,21 @@ app.post("/api/admin/national/squad", admin, (req, res) => {
       }
       return fail(res, `Игрок ${p.name} не имеет права выступать за сборную России.`);
     }
+    if (st === "final") {
+      const extList = Array.isArray(nt.current.extended) ? nt.current.extended : [];
+      if (!extList.includes(pid)) {
+        return fail(res, `Игрок ${p.name} не входит в расширенный состав. В основной состав попадают только игроки из расширенного состава.`);
+      }
+    }
     if (!nt.current[st].includes(pid)) nt.current[st].push(pid);
   } else if (action === "remove" && pid) {
     nt.current[st] = nt.current[st].filter((id) => id !== pid);
+    if (st === "extended" && Array.isArray(nt.current.final)) {
+      nt.current.final = nt.current.final.filter((id) => id !== pid);
+      if (nt.current.finalReasons) {
+        delete nt.current.finalReasons[pid];
+      }
+    }
     if (st === "final" && nt.current.finalReasons) {
       delete nt.current.finalReasons[pid];
     }

@@ -3162,7 +3162,11 @@ export async function renderNationalProposalsSection(
                 <td class="l">
                   <b>${e(pr.playerName)}</b> <span class="small muted">(${e(pr.pos)}, ${e(pr.teamName)})</span>
                   <div class="small muted">
-                    ${pr.inActiveSquad ? '<span style="color:#15803d;font-weight:700">В составе сборной</span>' : 'Кандидат'}
+                    ${pr.inFinal
+                      ? '<span style="color:#15803d;font-weight:700">В основном составе сборной</span>'
+                      : pr.inExtended
+                        ? '<span style="color:#0284c7;font-weight:600">В расширенном списке</span>'
+                        : 'Кандидат'}
                     ${pr.note ? ' · ' + e(pr.note) : ''}
                   </div>
                 </td>

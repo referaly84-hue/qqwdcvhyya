@@ -989,6 +989,60 @@ function ensureExtStyles() {
       .adcab-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
       .adcab-fmt-grid{grid-template-columns:1fr}
     }
+    .aderr-hero{
+      background:linear-gradient(135deg,#3b0d14 0%,#681421 100%);
+      color:#ffffff;
+      border-radius:14px;
+      padding:18px 20px;
+      margin-bottom:14px;
+      border:1px solid #881d2e;
+      display:flex;
+      flex-wrap:wrap;
+      align-items:center;
+      justify-content:space-between;
+      gap:14px;
+    }
+    .aderr-hero h2{margin:0 0 4px;font:700 20px Unbounded,sans-serif;color:#fff}
+    .aderr-hero-sub{font-size:13px;color:#fecdd3;line-height:1.45;max-width:700px}
+    .aderr-topgrid{
+      display:grid;
+      grid-template-columns:repeat(auto-fit,minmax(230px,1fr));
+      gap:10px;
+      margin-bottom:14px;
+    }
+    .aderr-topcard{
+      background:#fff;
+      border:1px solid #fecaca;
+      border-left:4px solid #dc2626;
+      border-radius:10px;
+      padding:10px 12px;
+      cursor:pointer;
+      transition:border-color .12s,box-shadow .12s;
+    }
+    .aderr-topcard:hover{border-color:#b91c1c;box-shadow:0 2px 8px rgba(185,28,28,.12)}
+    .aderr-mistake{
+      font-weight:700;
+      color:#7f1d1d;
+      line-height:1.4;
+      margin-top:4px;
+    }
+    .aderr-fix{
+      font-size:12px;
+      color:#166534;
+      background:#f0fdf4;
+      border:1px solid #bbf7d0;
+      border-radius:6px;
+      padding:4px 8px;
+      margin-top:5px;
+      line-height:1.4;
+    }
+    .aderr-tech{
+      font-size:11.5px;
+      color:#64748b;
+      margin-top:4px;
+      line-height:1.35;
+      word-break:break-word;
+    }
   `;
 }
 
@@ -1183,13 +1237,23 @@ export async function runAdsgramBlock(
   const blockId = String(session?.blockId || '').trim();
   const sessionToken = String(session?.sessionToken || '').trim();
   const requiresClick = Boolean(session?.requiresClick || blockKey === 'player_talk');
-  const cancelSession = (reason = 'cancel', detail = '') => {
+  const cancelSession = (reason = 'cancel', detail = '', afterError = false) => {
     if (sessionToken) {
-      api('/ads/cancel', { sessionToken, ...teamIdParam, reason, detail }).catch(() => {});
+      api('/ads/cancel', { sessionToken, ...teamIdParam, reason, detail, afterError }).catch(() => {});
     }
   };
-  const reportClientEvent = (kind: 'error' | 'cancel' | 'skip', detail: string) => {
-    api('/ads/client-event', { blockKey, blockId, kind, detail, ...teamIdParam }).catch(() => {});
+  const reportClientEvent = (kind: 'error' | 'cancel' | 'skip', detail: string, reasonCode?: string) => {
+    api('/ads/client-event', {
+      blockKey,
+      blockId,
+      kind,
+      reasonCode: reasonCode || kind,
+      detail,
+      sessionToken,
+      tgInitData,
+      tgUser,
+      ...teamIdParam,
+    }).catch(() => {});
   };
 
   if (blockKey === 'player_talk' && blockId !== '61793') {
@@ -1217,6 +1281,7 @@ export async function runAdsgramBlock(
 
     return new Promise((resolve) => {
       let resolved = false;
+      let taskErrorOccurred = false;
       let observer: MutationObserver | null = null;
       let watchdogTimer: any = null;
       let countdownTimer: any = null;
@@ -1273,6 +1338,7 @@ export async function runAdsgramBlock(
 
         const mountTaskElement = () => {
           if (!mountBox) return;
+          taskErrorOccurred = false;
           clearTaskStatus();
           if (watchdogTimer) clearTimeout(watchdogTimer);
           if (countdownTimer) clearInterval(countdownTimer);
@@ -1324,6 +1390,7 @@ export async function runAdsgramBlock(
 
           taskEl.addEventListener('onBannerNotFound', () => {
             taskEventSeen = true;
+            taskErrorOccurred = true;
             if (watchdogTimer) clearTimeout(watchdogTimer);
             const perfNow = typeof performance !== 'undefined' ? performance.now() : 120000;
             const coldLeftSec = perfNow < 120000 ? Math.ceil((120000 - perfNow) / 1000) : 0;
@@ -1331,7 +1398,8 @@ export async function runAdsgramBlock(
               'error',
               coldLeftSec > 2 && tgInitData
                 ? `Task onBannerNotFound (прогрев Mini App ~${coldLeftSec}с)`
-                : 'Task onBannerNotFound: нет активных кампаний'
+                : 'Task onBannerNotFound: нет активных кампаний',
+              'no_ad'
             );
             if (coldLeftSec > 2 && tgInitData) {
               let left = coldLeftSec;
@@ -1359,10 +1427,11 @@ export async function runAdsgramBlock(
 
           taskEl.addEventListener('onError', (ev: any) => {
             taskEventSeen = true;
+            taskErrorOccurred = true;
             if (watchdogTimer) clearTimeout(watchdogTimer);
             const detail = ev?.detail && typeof ev.detail === 'object' ? ev.detail.description : ev?.detail;
             const rawDetail = String(detail || ev?.description || 'Task onError');
-            reportClientEvent('error', `Task: ${rawDetail}`);
+            reportClientEvent('error', `Task: ${rawDetail}`, 'sdk_error');
             const msg = formatAdsgramErrMsg(
               detail || ev?.description,
               `Не удалось загрузить задание Adsgram (${blockId}).`
@@ -1372,13 +1441,15 @@ export async function runAdsgramBlock(
 
           taskEl.addEventListener('onTooLongSession', () => {
             taskEventSeen = true;
+            taskErrorOccurred = true;
             if (watchdogTimer) clearTimeout(watchdogTimer);
-            reportClientEvent('error', 'Task onTooLongSession: сессия устарела');
+            reportClientEvent('error', 'Task onTooLongSession: сессия устарела', 'too_long_session');
             showTaskStatus('Сессия слишком долгая — перезапустите Telegram Mini App для получения заданий Adsgram.', false);
           });
 
           taskEl.addEventListener('onFastReturn', () => {
-            reportClientEvent('cancel', 'Task onFastReturn: быстрый возврат без выполнения');
+            taskErrorOccurred = true;
+            reportClientEvent('cancel', 'Task onFastReturn: быстрый возврат без выполнения', 'fast_return');
             showTaskStatus('Вы слишком быстро вернулись — перейдите по заданию и оставайтесь там несколько секунд.', false);
           });
 
@@ -1388,7 +1459,8 @@ export async function runAdsgramBlock(
           if (!tgInitData) {
             watchdogTimer = setTimeout(() => {
               if (!resolved && !taskEventSeen && document.body.contains(el)) {
-                reportClientEvent('error', 'Task открыт вне Telegram Mini App (нет initData)');
+                taskErrorOccurred = true;
+                reportClientEvent('error', 'Task открыт вне Telegram Mini App (нет initData)', 'outside_telegram');
                 showTaskStatus(
                   'Блок Adsgram Task работает только внутри Telegram Mini App (в обычном браузере Telegram не передаёт параметры запуска).',
                   true
@@ -1406,7 +1478,7 @@ export async function runAdsgramBlock(
 
         if (cancelBtn) {
           cancelBtn.onclick = () => {
-            cancelSession('cancel', 'Закрыто окно Task-задания');
+            cancelSession('cancel', 'Закрыто окно Task-задания', taskErrorOccurred);
             closeModal();
             finish(null);
           };
@@ -1414,7 +1486,7 @@ export async function runAdsgramBlock(
 
         observer = new MutationObserver(() => {
           if (!document.body.contains(el)) {
-            cancelSession('cancel', 'Модальное окно Task закрыто');
+            cancelSession('cancel', 'Модальное окно Task закрыто', taskErrorOccurred);
             finish(null);
           }
         });
@@ -1573,6 +1645,7 @@ export async function runAdsgramBlock(
     } catch {}
   };
 
+  let completeCalled = false;
   try {
     const res = await controller.show();
     const isDone = Boolean(
@@ -1596,6 +1669,7 @@ export async function runAdsgramBlock(
     }
 
     const finalClicked = requiresClick ? clickDetected : true;
+    completeCalled = true;
     const completed = await api('/ads/complete', {
       sessionToken,
       ...teamIdParam,
@@ -1613,8 +1687,8 @@ export async function runAdsgramBlock(
     return { adProof: completed.adProof, blockKey, blockId: completed.blockId || blockId, clicked: !!completed.clicked, cooldown: completed.cooldown || null };
   } catch (err: any) {
     const rawMsg = String(err?.description || err?.message || eventError || '').trim();
-    const reason = bannerNotFound || /no ads/i.test(rawMsg) ? 'no_ad' : skipped ? 'skip' : (!clickDetected && requiresClick ? 'no_click' : 'error');
-    if (reason !== 'error' || !/клик по рекламе/i.test(rawMsg)) {
+    if (!completeCalled) {
+      const reason = bannerNotFound || /no ads/i.test(rawMsg) ? 'no_ad' : skipped ? 'skip' : (!clickDetected && requiresClick ? 'no_click' : 'error');
       cancelSession(reason, rawMsg || 'Promise show() отклонился');
     }
     toast(
@@ -4143,6 +4217,295 @@ export async function renderAdminAdsTab(ab: HTMLElement, ov: any, _reloadAdmin: 
   paint();
 }
 
+// ─── Admin Tab: Ad Errors ("Ошибка рекламы") ──────────────────────────────────
+let ADM_ADERR_CAT = 'all';
+let ADM_ADERR_BLK = 'all';
+let ADM_ADERR_Q = '';
+
+function adErrCatBadgeCls(cat: string): string {
+  switch (cat) {
+    case 'no_click':
+    case 'too_fast':
+    case 's2s_fail':
+    case 'sdk_blocked':
+    case 'config_block':
+      return 'err';
+    case 'skip_cancel':
+    case 'cooldown':
+    case 'limit':
+    case 'outside_telegram':
+    case 'session_proof':
+      return 'warn';
+    case 'no_ad':
+      return 'info';
+    default:
+      return 'muted';
+  }
+}
+
+export async function renderAdminAdErrorsTab(ab: HTMLElement, _ov: any, reloadAdmin: () => void) {
+  ensureExtStyles();
+  const { api, act, e } = B();
+
+  ab.innerHTML = '<div class="panel">Загрузка журнала ошибок рекламы…</div>';
+
+  let data: any;
+  try {
+    data = await api('/admin/ads/errors');
+  } catch (err: any) {
+    ab.innerHTML = `<div class="panel warn">Не удалось загрузить журнал ошибок рекламы: ${e(err?.message || 'Ошибка сервера')}</div>`;
+    return;
+  }
+
+  const paint = () => {
+    const allErrors: any[] = Array.isArray(data.errors) ? data.errors : [];
+    const categoryCounts: Record<string, number> = data.categoryCounts || {};
+    const categoryLabels: Record<string, string> = data.categoryLabels || {};
+    const topMistakes: any[] = Array.isArray(data.topMistakes) ? data.topMistakes : [];
+    const blocks: any[] = Array.isArray(data.blocks) ? data.blocks : [];
+
+    const orderedCats = [
+      'skip_cancel',
+      'no_click',
+      'too_fast',
+      'cooldown',
+      'limit',
+      'outside_telegram',
+      's2s_fail',
+      'no_ad',
+      'sdk_blocked',
+      'session_proof',
+      'config_block',
+      'other',
+    ].filter((c) => Number(categoryCounts[c] || 0) > 0 || ADM_ADERR_CAT === c);
+
+    const q = ADM_ADERR_Q.trim().toLowerCase();
+    const filtered = allErrors.filter((item) => {
+      if (ADM_ADERR_CAT !== 'all' && item.category !== ADM_ADERR_CAT) return false;
+      if (ADM_ADERR_BLK !== 'all' && item.blockKey !== ADM_ADERR_BLK) return false;
+      if (!q) return true;
+      const hay = [
+        item.actorLabel,
+        item.teamName,
+        item.tgId,
+        item.tgUsername ? '@' + item.tgUsername : '',
+        item.blockLabel,
+        item.blockId,
+        item.blockKey,
+        item.categoryLabel,
+        item.userMistake,
+        item.howToFix,
+        item.detail,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+
+    const catButtonsHtml = [
+      `<button type="button" data-aderr-cat="all" class="${ADM_ADERR_CAT === 'all' ? 'on' : ''}">Все ошибки (${allErrors.length})</button>`,
+      ...orderedCats.map(
+        (cat) =>
+          `<button type="button" data-aderr-cat="${e(cat)}" class="${ADM_ADERR_CAT === cat ? 'on' : ''}">${e(
+            categoryLabels[cat] || cat
+          )} (${Number(categoryCounts[cat] || 0)})</button>`
+      ),
+    ].join('');
+
+    const topHtml = topMistakes.length
+      ? `<div class="aderr-topgrid">
+          ${topMistakes
+            .slice(0, 4)
+            .map(
+              (m) => `
+              <div class="aderr-topcard" data-aderr-top="${e(m.category)}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span class="adcab-badge err">${e(m.category)}</span>
+                  <b style="font-size:15px;color:#991b1b">${Number(m.count || 0)}×</b>
+                </div>
+                <div class="small" style="margin-top:6px;color:#1e293b;font-weight:600;line-height:1.35">${e(m.label)}</div>
+              </div>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const rowsHtml = filtered.length
+      ? filtered
+          .map((item) => {
+            const dt = new Date(item.ts || Date.now());
+            const timeStr = dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            const dateStr = dt.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+            const secStr =
+              item.durationMs !== undefined && item.durationMs !== null
+                ? `${(Number(item.durationMs) / 1000).toFixed(1)} сек`
+                : '';
+            const clickStr = item.requiresClick
+              ? item.clicked
+                ? ' · Клик: да'
+                : ' · Клик: НЕТ'
+              : '';
+            const badgeCls = adErrCatBadgeCls(item.category);
+
+            return `
+              <tr>
+                <td style="white-space:nowrap;vertical-align:top">
+                  <div style="font-weight:700">${e(timeStr)}</div>
+                  <div class="small muted">${e(dateStr)} · ${e(fmtRelTime(item.ts))}</div>
+                </td>
+                <td style="vertical-align:top;min-width:170px">
+                  <div style="font-weight:700;color:#0f172a">${e(item.actorLabel || 'Пользователь')}</div>
+                  ${item.teamName ? `<div class="small" style="color:#166534;font-weight:600">Клуб: ${e(item.teamName)}</div>` : ''}
+                  <div class="small muted">
+                    ${item.tgId ? `TG ID: <code>${e(item.tgId)}</code>` : 'Браузер (без TG ID)'}
+                    ${item.tgUsername ? ` · @${e(item.tgUsername)}` : ''}
+                  </div>
+                </td>
+                <td style="vertical-align:top;min-width:190px">
+                  <div style="font-weight:600">${e(item.blockLabel || item.blockKey || '—')}</div>
+                  <div class="small muted" style="margin-top:2px">
+                    ID: <code>${e(item.blockId || '—')}</code>
+                    ${item.blockKey ? ` · <code>${e(item.blockKey)}</code>` : ''}
+                  </div>
+                  <div style="margin-top:4px"><span class="adcab-badge muted">${e(item.stageLabel || item.stage)}</span></div>
+                </td>
+                <td style="vertical-align:top;min-width:320px">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="adcab-badge ${badgeCls}">${e(item.categoryLabel || item.category)}</span>
+                    ${secStr ? `<span class="small muted">Длительность: <b>${e(secStr)}</b>${e(clickStr)}</span>` : ''}
+                  </div>
+                  <div class="aderr-mistake">${e(item.userMistake)}</div>
+                  ${item.howToFix ? `<div class="aderr-fix"><b>Что нужно:</b> ${e(item.howToFix)}</div>` : ''}
+                  ${item.detail && item.detail !== item.userMistake ? `<div class="aderr-tech">Техническая причина: ${e(item.detail)}</div>` : ''}
+                </td>
+              </tr>`;
+          })
+          .join('')
+      : `<tr><td colspan="4" class="small muted" style="text-align:center;padding:24px">
+          ${
+            allErrors.length
+              ? 'По выбранным фильтрам ошибочных запросов не найдено.'
+              : 'Ошибочных запросов пока нет — все недавние показы рекламы прошли без отказов.'
+          }
+        </td></tr>`;
+
+    ab.innerHTML = `
+      <div class="aderr-hero">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+            <h2>Ошибка рекламы</h2>
+            <span class="adcab-badge err">Ошибок: ${Number(data.totalErrors || 0)}</span>
+          </div>
+          <div class="aderr-hero-sub">
+            Показываются только ошибочные запросы, при которых награда за рекламу не была зачислена: что именно пользователь сделал не так (пропустил, не кликнул, не выдержал перерыв, открыл вне Telegram, включил AdBlock) или почему сервер отклонил показ.
+          </div>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn sm" id="aderr_refresh" style="background:#f0c419;color:#0d2f21;font-weight:700">🔄 Обновить</button>
+          <button type="button" class="btn sm alt" id="aderr_clear">🧹 Очистить ошибки</button>
+        </div>
+      </div>
+
+      ${topHtml}
+
+      <div class="adcab-subtabs">${catButtonsHtml}</div>
+
+      <div class="panel">
+        <div class="row sp" style="gap:10px;flex-wrap:wrap;margin-bottom:12px">
+          <div class="row" style="gap:8px;flex-wrap:wrap;flex:1">
+            <select id="aderr_blk" style="min-width:240px;max-width:340px">
+              <option value="all">Все рекламные блоки</option>
+              ${blocks
+                .map(
+                  (b) =>
+                    `<option value="${e(b.key)}" ${ADM_ADERR_BLK === b.key ? 'selected' : ''}>${e(b.label)} (${e(b.blockId)})</option>`
+                )
+                .join('')}
+            </select>
+            <input type="text" id="aderr_q" value="${e(ADM_ADERR_Q)}" placeholder="Поиск: имя, @username, TG ID, клуб, Block ID, причина…" style="min-width:260px;flex:1" />
+          </div>
+          <div class="small muted">Показано: <b>${filtered.length}</b> из <b>${allErrors.length}</b></div>
+        </div>
+
+        <div style="overflow-x:auto">
+          <table class="tbl" style="width:100%">
+            <thead>
+              <tr>
+                <th>Время</th>
+                <th>Пользователь / Клуб</th>
+                <th>Блок и этап</th>
+                <th>Что сделал не так и почему не зачислилось</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    const refreshBtn = document.getElementById('aderr_refresh');
+    if (refreshBtn) {
+      refreshBtn.onclick = () => renderAdminAdErrorsTab(ab, _ov, reloadAdmin);
+    }
+
+    const clearBtn = document.getElementById('aderr_clear');
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        await act(() => api('/admin/ads/errors/clear', {}), 'Журнал ошибок рекламы очищен');
+        ADM_ADERR_CAT = 'all';
+        ADM_ADERR_BLK = 'all';
+        ADM_ADERR_Q = '';
+        reloadAdmin();
+      };
+    }
+
+    ab.querySelectorAll('[data-aderr-cat]').forEach((btn) => {
+      (btn as HTMLButtonElement).onclick = () => {
+        ADM_ADERR_CAT = (btn as HTMLElement).dataset.aderrCat || 'all';
+        paint();
+      };
+    });
+
+    ab.querySelectorAll('[data-aderr-top]').forEach((card) => {
+      (card as HTMLElement).onclick = () => {
+        const label = (card as HTMLElement).dataset.aderrTop || '';
+        const matchedCat = Object.keys(categoryLabels).find((k) => categoryLabels[k] === label);
+        if (matchedCat) {
+          ADM_ADERR_CAT = ADM_ADERR_CAT === matchedCat ? 'all' : matchedCat;
+          paint();
+        }
+      };
+    });
+
+    const blkSel = document.getElementById('aderr_blk') as HTMLSelectElement | null;
+    if (blkSel) {
+      blkSel.onchange = () => {
+        ADM_ADERR_BLK = blkSel.value || 'all';
+        paint();
+      };
+    }
+
+    const qInp = document.getElementById('aderr_q') as HTMLInputElement | null;
+    if (qInp) {
+      qInp.oninput = () => {
+        ADM_ADERR_Q = qInp.value || '';
+        const pos = qInp.selectionStart ?? ADM_ADERR_Q.length;
+        paint();
+        const nextInp = document.getElementById('aderr_q') as HTMLInputElement | null;
+        if (nextInp) {
+          nextInp.focus();
+          try {
+            nextInp.setSelectionRange(pos, pos);
+          } catch {}
+        }
+      };
+    }
+  };
+
+  paint();
+}
+
 window.__RPL_EXT__ = {
   getClientHeaders,
   syncTelegramAuth,
@@ -4154,6 +4517,7 @@ window.__RPL_EXT__ = {
   collectAdminAdsBlocks,
   collectAdminAdsRequireS2S,
   renderAdminAdsTab,
+  renderAdminAdErrorsTab,
 };
 
 if (typeof window !== 'undefined' && (window.Telegram?.WebApp?.initData || window.Telegram?.WebApp?.initDataUnsafe?.user?.id)) {

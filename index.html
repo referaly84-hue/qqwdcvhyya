@@ -14600,6 +14600,7 @@ async function pgAdmin(app) {
     ['budget', 'Бюджет'],
     ['fines', '⚖️ КДК и Фэйр-плэй'],
     ['ads', '📢 Реклама'],
+    ['ad_errors', `🚫 Ошибка рекламы${ov.adErrorsCount ? ' (' + ov.adErrorsCount + ')' : ''}`],
     ['ai', '🧠 ИИ'],
     ['aiq', '🤖 Очередь ИИ'],
     ['aihistory', '📜 История ИИ'],
@@ -20466,6 +20467,10 @@ ${(r.matchFormatInfo || r.subRules || r.varInfo || r.tieBreakerInfo) ? `<div cla
   else if (AT === 'ads') {
     const ext = await ensureExt();
     await ext.renderAdminAdsTab(ab, ov, re);
+  }
+  else if (AT === 'ad_errors') {
+    const ext = await ensureExt();
+    await ext.renderAdminAdErrorsTab(ab, ov, re);
   }
   else if (AT === 'fines') {
     const fnExt = await ensureFines();

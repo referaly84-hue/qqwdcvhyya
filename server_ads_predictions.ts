@@ -470,10 +470,27 @@ export function creditNtFriendlyAd(
 ): { ok: true } | { ok: false; error: string } {
   const db = ctx.getDb();
   if (!(NT_FRIENDLY_BLOCK_KEYS as readonly string[]).includes(blockKey)) {
+    recordAdFailure(ctx, {
+      stage: 'credit',
+      category: 'config_block',
+      blockKey,
+      actorKey,
+      userMistake: 'Передан неизвестный ключ рекламного блока для матча со сборной.',
+      howToFix: 'Обновите страницу или выберите один из двух доступных рекламных блоков.',
+      detail: `creditNtFriendlyAd: неизвестный blockKey=${blockKey}`,
+    });
     return { ok: false, error: 'Неизвестный рекламный блок для матча со сборной.' };
   }
   const chk = checkNtFriendlyAdAllowed(db, teamId, blockKey);
-  if (!chk.ok) return chk;
+  if (!chk.ok) {
+    recordAdFailure(ctx, {
+      stage: 'credit',
+      blockKey,
+      actorKey,
+      detail: chk.error,
+    });
+    return chk;
+  }
   const v = verifyAndConsumeAdProof(adProof, blockKey, actorKey, false, actorKey.startsWith('club:') ? 'admin' : undefined);
   if (!v.ok) return v;
   const st = ensureNtFriendlyState(db, teamId);
@@ -1837,6 +1854,274 @@ function bumpErrorReason(rawReason: string) {
   errorReasonCounts[clean] = (errorReasonCounts[clean] || 0) + 1;
 }
 
+export type AdErrorCategory =
+  | 'skip_cancel'
+  | 'no_click'
+  | 'too_fast'
+  | 'cooldown'
+  | 'limit'
+  | 'outside_telegram'
+  | 's2s_fail'
+  | 'no_ad'
+  | 'sdk_blocked'
+  | 'session_proof'
+  | 'config_block'
+  | 'other';
+
+export const AD_ERROR_CATEGORY_LABELS: Record<AdErrorCategory, string> = {
+  skip_cancel: 'Пропуск / закрытие',
+  no_click: 'Не кликнул по рекламе',
+  too_fast: 'Слишком быстро (антибот)',
+  cooldown: 'Не выдержан перерыв',
+  limit: 'Достигнут лимит',
+  outside_telegram: 'Вне Telegram Mini App',
+  s2s_fail: 'Нет S2S-подтверждения',
+  no_ad: 'Adsgram не выдал рекламу',
+  sdk_blocked: 'Блокировщик / сбой SDK',
+  session_proof: 'Проблема с сессией',
+  config_block: 'Неверный / не настроен Block ID',
+  other: 'Отказ на проверке',
+};
+
+export interface AdErrorLogItem {
+  id: string;
+  ts: number;
+  iso: string;
+  stage: 'start' | 'sdk' | 'complete' | 'credit';
+  stageLabel: string;
+  category: AdErrorCategory;
+  categoryLabel: string;
+  blockKey: string;
+  blockLabel: string;
+  blockId: string;
+  actorKey: string;
+  actorLabel: string;
+  tgId: string;
+  tgUsername: string;
+  teamId: string | null;
+  teamName: string;
+  userMistake: string;
+  howToFix: string;
+  detail: string;
+  durationMs?: number;
+  requiresClick?: boolean;
+  clicked?: boolean;
+}
+
+const MAX_AD_ERROR_LOGS = 350;
+const fallbackAdErrorLogs: AdErrorLogItem[] = [];
+let registeredAdCtx: AdServerContext | null = null;
+
+function getAdErrorLogs(db: any): AdErrorLogItem[] {
+  if (db && Array.isArray(db.adErrorLogs)) return db.adErrorLogs;
+  return fallbackAdErrorLogs;
+}
+
+function diagnoseAdError(params: {
+  stage: 'start' | 'sdk' | 'complete' | 'credit';
+  category?: AdErrorCategory;
+  reasonCode?: string;
+  blockKey?: string;
+  blockId?: string;
+  detail: string;
+  durationMs?: number;
+  minWatchMs?: number;
+  requiresClick?: boolean;
+  clicked?: boolean;
+  userMistake?: string;
+  howToFix?: string;
+}): { category: AdErrorCategory; userMistake: string; howToFix: string } {
+  const raw = String(params.detail || '').trim();
+  const low = raw.toLowerCase();
+  const rc = String(params.reasonCode || '').trim().toLowerCase();
+  const secStr = params.durationMs !== undefined ? `${(params.durationMs / 1000).toFixed(1)} сек` : '';
+
+  let category: AdErrorCategory | undefined = params.category;
+
+  if (!category) {
+    if (rc === 'no_click' || /клик.*не зафиксирован|без клика|без обязательного клика|необходимо кликнуть/i.test(low)) {
+      category = 'no_click';
+    } else if (rc === 'fast_return' || /слишком быстро|too_fast|onfastreturn/i.test(low)) {
+      category = 'too_fast';
+    } else if (/outside telegram|initdata|вне telegram|telegram mini app|launch parameters|open your app in telegram|откройте игру.*telegram/i.test(low)) {
+      category = 'outside_telegram';
+    } else if (rc === 'no_ad' || /no ads|bannernotfound|onbannernotfound|нет активных кампаний|не подобрана для показа|не найдено/i.test(low)) {
+      category = 'no_ad';
+    } else if (/s2s|reward url|reward callback/i.test(low)) {
+      category = 's2s_fail';
+    } else if (/блокировщик|adblock|adsgram\.init|не загружен|<adsgram-task>|sdk_error|wrong prefix|is not active|is not found|url.*not equal|ontoolongsession|сессия устарела|onnonstopshow/i.test(low)) {
+      category = 'sdk_blocked';
+    } else if (rc === 'skip' || rc === 'cancel' || /пропущ|skip|закрыл|закрыто|отменён|отменен|не была досмотрена|не завершён|не завершен|promise show\(\) отклонился/i.test(low)) {
+      category = 'skip_cancel';
+    } else if (/перерыв|подождите ещё|cooldown|несколько секунд/i.test(low)) {
+      category = 'cooldown';
+    } else if (/лимит|исчерпан|уже разговаривали|100 просмотров|30 просмотров/i.test(low)) {
+      category = 'limit';
+    } else if (/не настроен|заглушк|неизвестный рекламный блок|неверный id рекламного блока|block id/i.test(low)) {
+      category = 'config_block';
+    } else if (/сесси|использован|не принадлежит|истекл|не найдена|просмотреть рекламу/i.test(low)) {
+      category = 'session_proof';
+    } else {
+      category = 'other';
+    }
+  }
+
+  let userMistake = String(params.userMistake || '').trim();
+  let howToFix = String(params.howToFix || '').trim();
+
+  if (!userMistake) {
+    switch (category) {
+      case 'skip_cancel':
+        userMistake = secStr
+          ? `Пользователь закрыл или пропустил рекламу до завершения показа (через ${secStr}).`
+          : 'Пользователь закрыл или пропустил рекламу до завершения показа.';
+        howToFix = 'Не нажимать «Закрыть / Пропустить» и дождаться окончания таймера и выдачи награды.';
+        break;
+      case 'no_click':
+        userMistake = `Пользователь досмотрел рекламу${secStr ? ` (${secStr})` : ''}, но НЕ кликнул / не перешёл по объявлению (для этого блока клик обязателен).`;
+        howToFix = 'Во время показа обязательно нажать на само рекламное объявление/кнопку перехода, а не только закрывать окно.';
+        break;
+      case 'too_fast':
+        userMistake = /onfastreturn|быстрый возврат/i.test(low)
+          ? 'Пользователь перешёл в Task-задание и мгновенно вернулся назад, не дождавшись проверки.'
+          : `Показ завершился подозрительно быстро (${secStr || 'меньше минимума'}), сервер сработал как антибот-защита.`;
+        howToFix = 'Открыть рекламное объявление/задание, выдержать несколько секунд на странице и только потом вернуться.';
+        break;
+      case 'cooldown':
+        userMistake = `Пользователь попытался посмотреть рекламу повторно, не дождавшись окончания обязательного перерыва (${raw}).`;
+        howToFix = 'Дождаться окончания таймера перерыва и повторить просмотр.';
+        break;
+      case 'limit':
+        userMistake = `Исчерпан суточный или турнирный лимит просмотров: ${raw}`;
+        howToFix = 'Выбрать другой доступный рекламный блок или дождаться сброса суточного лимита.';
+        break;
+      case 'outside_telegram':
+        userMistake = 'Игрок открыл приложение в обычном браузере вне Telegram Mini App, поэтому Telegram не передал данные пользователя для проверки Adsgram.';
+        howToFix = 'Открыть игру именно внутри Telegram через кнопку Mini App в боте.';
+        break;
+      case 's2s_fail':
+        userMistake = 'Клиент прислал завершение, но сервер Adsgram не прислал S2S Reward-подтверждение за 3 секунды (строгий режим S2S).';
+        howToFix = 'Проверить Reward URL в кабинете Adsgram и стабильность интернета игрока (либо играть в Telegram Mini App с корректным tgId).';
+        break;
+      case 'no_ad':
+        userMistake = 'У Adsgram в этот момент не оказалось подходящей рекламы (ошибка не на стороне игрока: пустой подбор / прогрев Mini App / нехватка кампаний).';
+        howToFix = 'Подождать 1–2 минуты или попробовать нажать «Повторить» чуть позже.';
+        break;
+      case 'sdk_blocked':
+        if (/сессия устарела|ontoolongsession|too old/i.test(low)) {
+          userMistake = 'Сессия Telegram Mini App у игрока открыта слишком давно, и Adsgram её отклонил.';
+          howToFix = 'Полностью закрыть и заново открыть Telegram Mini App.';
+        } else {
+          userMistake = `Сработал блокировщик рекламы, VPN/DNS-фильтр или ошибка скрипта Adsgram (${raw}).`;
+          howToFix = 'Отключить AdBlock / VPN / блокирующий DNS (AdGuard) и перезапустить приложение.';
+        }
+        break;
+      case 'session_proof':
+        userMistake = `Недействительная, устаревшая или повторно отправленная рекламная сессия (${raw}).`;
+        howToFix = 'Запустить новый просмотр рекламы с нуля (не дублировать запрос и не затягивать отправку более чем на 10–15 минут).';
+        break;
+      case 'config_block':
+        userMistake = `Административная или техническая проблема настройки рекламного блока: ${raw}`;
+        howToFix = 'Проверить Block ID в разделе Админка → Реклама → Настройки блоков.';
+        break;
+      default:
+        userMistake = `Действие после просмотра отклонено сервером: ${raw}`;
+        howToFix = 'Проверить игровые условия действия перед повторным просмотром рекламы.';
+        break;
+    }
+  }
+
+  return { category, userMistake, howToFix };
+}
+
+function recordAdFailure(
+  ctx: AdServerContext | null,
+  params: {
+    stage: 'start' | 'sdk' | 'complete' | 'credit';
+    category?: AdErrorCategory;
+    reasonCode?: string;
+    blockKey?: string;
+    blockId?: string;
+    actorKey?: string;
+    tgId?: string;
+    tgUsername?: string;
+    durationMs?: number;
+    minWatchMs?: number;
+    requiresClick?: boolean;
+    clicked?: boolean;
+    detail: string;
+    userMistake?: string;
+    howToFix?: string;
+  }
+) {
+  const now = Date.now();
+  const blockKey = String(params.blockKey || '').trim();
+  const def = ADSGRAM_BLOCKS.find((b) => b.key === blockKey);
+  const db = ctx?.getDb();
+  const configuredId = blockKey && db ? getAdsgramBlocks(db)[blockKey] : '';
+  const blockId = String(params.blockId || configuredId || def?.defaultBlockId || '').trim();
+  const actorKey = String(params.actorKey || '').trim();
+  const teamId = actorKey.startsWith('club:') ? actorKey.slice(5) : null;
+  const teamName = teamId && ctx ? (ctx.tn(teamId) || teamId) : '';
+  const tgId = String(params.tgId || '').replace(/[^0-9]/g, '').slice(0, 32);
+
+  let tgUsername = String(params.tgUsername || '').replace(/^@/, '').trim();
+  if (!tgUsername && db) {
+    const prof = actorKey ? db.ownerProfiles?.[actorKey] : null;
+    const tgRec = tgId ? db.telegramUsers?.[`tg_${tgId}`] : null;
+    tgUsername = String(prof?.telegramUsername || tgRec?.username || '').replace(/^@/, '').trim();
+  }
+
+  const stageLabelMap: Record<AdErrorLogItem['stage'], string> = {
+    start: 'Перед показом',
+    sdk: 'Во время показа SDK',
+    complete: 'Проверка просмотра',
+    credit: 'Начисление награды',
+  };
+
+  const diag = diagnoseAdError(params);
+  const item: AdErrorLogItem = {
+    id: 'aderr_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+    ts: now,
+    iso: new Date(now).toISOString(),
+    stage: params.stage,
+    stageLabel: stageLabelMap[params.stage] || params.stage,
+    category: diag.category,
+    categoryLabel: AD_ERROR_CATEGORY_LABELS[diag.category] || diag.category,
+    blockKey,
+    blockLabel: def?.label || (blockKey || 'Неизвестный блок'),
+    blockId: blockId || '—',
+    actorKey,
+    actorLabel: resolveActorLabelForLog(ctx, actorKey, tgId),
+    tgId,
+    tgUsername,
+    teamId,
+    teamName,
+    userMistake: diag.userMistake.slice(0, 320),
+    howToFix: diag.howToFix.slice(0, 260),
+    detail: String(params.detail || '').slice(0, 280),
+    durationMs: params.durationMs,
+    requiresClick: params.requiresClick,
+    clicked: params.clicked,
+  };
+
+  if (db) {
+    if (!Array.isArray(db.adErrorLogs)) db.adErrorLogs = [];
+    db.adErrorLogs.unshift(item);
+    if (db.adErrorLogs.length > MAX_AD_ERROR_LOGS) {
+      db.adErrorLogs.length = MAX_AD_ERROR_LOGS;
+    }
+    try {
+      ctx?.save();
+    } catch {}
+  } else {
+    fallbackAdErrorLogs.unshift(item);
+    if (fallbackAdErrorLogs.length > MAX_AD_ERROR_LOGS) {
+      fallbackAdErrorLogs.length = MAX_AD_ERROR_LOGS;
+    }
+  }
+}
+
 function resolveBlockKeyBySdkId(db: any, blockId: string): string {
   const clean = String(blockId || '').trim();
   if (!clean) return '';
@@ -2340,34 +2625,66 @@ export function verifyAndConsumeAdProof(
   callerRole?: string,
   expectedBlockId?: string
 ): { ok: true } | { ok: false; error: string } {
-  if (!adProof) return { ok: false, error: 'Необходимо просмотреть рекламу Adsgram перед выполнением действия.' };
+  const failProof = (
+    error: string,
+    category: AdErrorCategory,
+    s?: PendingAdSession
+  ): { ok: false; error: string } => {
+    getMemBlockCounter(expectedBlockKey).errors += 1;
+    bumpErrorReason(error);
+    recordAdFailure(registeredAdCtx, {
+      stage: 'credit',
+      category,
+      blockKey: expectedBlockKey,
+      blockId: s?.blockId || expectedBlockId,
+      actorKey,
+      tgId: s?.tgId,
+      durationMs: s ? Date.now() - s.startedAt : undefined,
+      requiresClick: requireClick || s?.requiresClick,
+      clicked: s?.clicked,
+      detail: error,
+    });
+    return { ok: false, error };
+  };
+
+  if (!adProof) {
+    return failProof('Необходимо просмотреть рекламу Adsgram перед выполнением действия.', 'session_proof');
+  }
   const s = adSessions.get(String(adProof));
-  if (!s) return { ok: false, error: 'Рекламная сессия не найдена или истекла. Посмотрите рекламу заново.' };
-  if (s.consumed) return { ok: false, error: 'Этот просмотр рекламы уже использован.' };
-  if (!s.verified) return { ok: false, error: 'Просмотр рекламы не завершён и не подтверждён.' };
+  if (!s) {
+    return failProof('Рекламная сессия не найдена или истекла. Посмотрите рекламу заново.', 'session_proof');
+  }
+  if (s.consumed) {
+    return failProof('Этот просмотр рекламы уже использован.', 'session_proof', s);
+  }
+  if (!s.verified) {
+    return failProof('Просмотр рекламы не завершён и не подтверждён.', 'session_proof', s);
+  }
   const now = Date.now();
   if (now - (s.verifiedAt || s.startedAt) > 10 * 60 * 1000) {
     adSessions.delete(s.token);
-    return { ok: false, error: 'Подтверждение просмотра рекламы истекло. Посмотрите рекламу заново.' };
+    return failProof('Подтверждение просмотра рекламы истекло. Посмотрите рекламу заново.', 'session_proof', s);
   }
-  if (s.blockKey !== expectedBlockKey) return { ok: false, error: 'Несоответствие рекламного блока Adsgram.' };
+  if (s.blockKey !== expectedBlockKey) {
+    return failProof(`Несоответствие рекламного блока Adsgram (ожидался ${expectedBlockKey}, получен ${s.blockKey}).`, 'session_proof', s);
+  }
   const requiredBlockId = expectedBlockId || (expectedBlockKey === 'player_talk' ? PLAYER_TALK_REQUIRED_BLOCK_ID : undefined);
   if (requiredBlockId && String(s.blockId || '').trim() !== String(requiredBlockId).trim()) {
     adSessions.delete(s.token);
-    return { ok: false, error: `Требуется рекламный блок Adsgram #${requiredBlockId} (получен ${s.blockId || '—'}).` };
+    return failProof(`Требуется рекламный блок Adsgram #${requiredBlockId} (получен ${s.blockId || '—'}).`, 'config_block', s);
   }
   const def = ADSGRAM_BLOCKS.find((b) => b.key === expectedBlockKey);
   if (!isConfiguredAdsgramBlockId(def, s.blockId)) {
     adSessions.delete(s.token);
-    return { ok: false, error: 'Рекламный блок Adsgram не настроен.' };
+    return failProof('Рекламный блок Adsgram не настроен.', 'config_block', s);
   }
   const adminClubBridge =
     callerRole === 'admin' && s.actorKey.startsWith('admin:') && actorKey.startsWith('club:');
   if (s.actorKey !== actorKey && !adminClubBridge) {
-    return { ok: false, error: 'Сессия рекламы принадлежит другому пользователю.' };
+    return failProof('Сессия рекламы принадлежит другому пользователю.', 'session_proof', s);
   }
   if ((requireClick || expectedBlockKey === 'player_talk') && !s.clicked) {
-    return { ok: false, error: 'Необходимо кликнуть по рекламному объявлению (просмотр без клика не засчитан).' };
+    return failProof('Необходимо кликнуть по рекламному объявлению (просмотр без клика не засчитан).', 'no_click', s);
   }
   s.consumed = true;
   return { ok: true };
@@ -2608,17 +2925,15 @@ export function checkAndConsumeFriendlyRequestAd(
   db.friendlyAdUsage[teamId] ||= {};
   const used = Number(db.friendlyAdUsage[teamId][breakId] || 0);
   if (used >= FRIENDLY_BREAK_LIMIT) {
-    return {
-      ok: false,
-      error: `Достигнут лимит заявок на товарищеские матчи за этот перерыв на сборные (${FRIENDLY_BREAK_LIMIT}/${FRIENDLY_BREAK_LIMIT}).`,
-    };
+    const err = `Достигнут лимит заявок на товарищеские матчи за этот перерыв на сборные (${FRIENDLY_BREAK_LIMIT}/${FRIENDLY_BREAK_LIMIT}).`;
+    recordAdFailure(registeredAdCtx, { stage: 'credit', category: 'limit', blockKey: 'friendly_request', actorKey, detail: err });
+    return { ok: false, error: err };
   }
   const frCd = getFriendlyCooldownSummary(db, actorKey);
   if (frCd.cooldownRemainingMs > 0) {
-    return {
-      ok: false,
-      error: `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(frCd.cooldownRemainingMs)}.`,
-    };
+    const err = `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(frCd.cooldownRemainingMs)}.`;
+    recordAdFailure(registeredAdCtx, { stage: 'credit', category: 'cooldown', blockKey: 'friendly_request', actorKey, detail: err });
+    return { ok: false, error: err };
   }
   const v = verifyAndConsumeAdProof(adProof, 'friendly_request', actorKey, true, actorKey.startsWith('club:') ? 'admin' : undefined);
   if (!v.ok) return v;
@@ -2634,10 +2949,9 @@ export function checkAndConsumeFriendlyAcceptAd(
 ): { ok: true } | { ok: false; error: string } {
   const frCd = getFriendlyCooldownSummary(db, actorKey);
   if (frCd.cooldownRemainingMs > 0) {
-    return {
-      ok: false,
-      error: `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(frCd.cooldownRemainingMs)}.`,
-    };
+    const err = `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(frCd.cooldownRemainingMs)}.`;
+    recordAdFailure(registeredAdCtx, { stage: 'credit', category: 'cooldown', blockKey: 'friendly_accept', actorKey, detail: err });
+    return { ok: false, error: err };
   }
   const v = verifyAndConsumeAdProof(adProof, 'friendly_accept', actorKey, false, actorKey.startsWith('club:') ? 'admin' : undefined);
   if (!v.ok) return v;
@@ -3655,6 +3969,8 @@ function executeCoinsCredit(
 }
 
 export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerContext) {
+  registeredAdCtx = ctx;
+
   // ─── Adsgram Config & Ad Session Lifecycle ────────────────────────────────────
   app.get('/api/ads/config', (req, res) => {
     const db = ctx.getDb();
@@ -3677,23 +3993,58 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     pruneAdSessions();
     const blockKey = String(req.body?.blockKey || '').trim();
     const def = ADSGRAM_BLOCKS.find((b) => b.key === blockKey);
-    if (!def) return ctx.fail(res, 'Неизвестный рекламный блок Adsgram');
+    const actor = resolveActor(req);
+    const hints = extractTgHintsFromReq(ctx, req);
+    const tgId = String(hints.tgId || '').replace(/[^0-9]/g, '');
+
+    const failStart = (
+      msg: string,
+      opts?: { category?: AdErrorCategory; blockId?: string; userMistake?: string; howToFix?: string }
+    ) => {
+      getMemBlockCounter(blockKey || '__unknown__').errors += 1;
+      bumpErrorReason(msg);
+      pushAdEvent(ctx, {
+        type: 'error',
+        blockKey,
+        blockId: opts?.blockId || '',
+        actorKey: actor.actorKey,
+        tgId,
+        detail: msg,
+      });
+      recordAdFailure(ctx, {
+        stage: 'start',
+        category: opts?.category,
+        blockKey,
+        blockId: opts?.blockId,
+        actorKey: actor.actorKey,
+        tgId,
+        tgUsername: hints.username,
+        detail: msg,
+        userMistake: opts?.userMistake,
+        howToFix: opts?.howToFix,
+      });
+      return ctx.fail(res, msg);
+    };
+
+    if (!def) {
+      return failStart('Неизвестный рекламный блок Adsgram', { category: 'config_block' });
+    }
     const db = ctx.getDb();
     const blocks = getAdsgramBlocks(db);
     const blockId = String(blocks[blockKey] || '').trim();
     if (!isConfiguredAdsgramBlockId(def, blockId)) {
-      return ctx.fail(
-        res,
-        `Рекламный блок «${def.label}» ещё не настроен (сейчас указана заглушка «${blockId}»). Укажите реальный Block ID из кабинета Adsgram в Админке → Настройки.`
+      return failStart(
+        `Рекламный блок «${def.label}» ещё не настроен (сейчас указана заглушка «${blockId}»). Укажите реальный Block ID из кабинета Adsgram в Админке → Настройки.`,
+        { category: 'config_block', blockId }
       );
     }
 
-    const actor = resolveActor(req);
-    const hints = extractTgHintsFromReq(ctx, req);
-    const tgId = String(hints.tgId || '').replace(/[^0-9]/g, '');
     const supportsS2S = !blockId.toLowerCase().startsWith('int-');
     if (db.settings?.requireAdsgramS2S && supportsS2S && !tgId) {
-      return ctx.fail(res, 'Для строгой S2S-проверки просмотра рекламы откройте игру внутри Telegram Mini App.');
+      return failStart('Для строгой S2S-проверки просмотра рекламы откройте игру внутри Telegram Mini App.', {
+        category: 'outside_telegram',
+        blockId,
+      });
     }
 
     const isAdminTest = req.body?.isAdminTest === true && (req as any).me?.role === 'admin';
@@ -3702,66 +4053,78 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
         const wallet = ensureWallet(db, actor.actorKey);
         const maxViews = PREDICTION_AD_MAX_PER_CYCLE;
         if (Number(wallet.adCounts[blockKey] || 0) >= maxViews) {
-          return ctx.fail(res, `Достигнут лимит блока (${maxViews}/${maxViews} за 24 часа).`);
+          return failStart(`Достигнут лимит блока (${maxViews}/${maxViews} за 24 часа).`, { category: 'limit', blockId });
         }
         const cdLeft = getCooldownLeftMs(wallet.lastAdAt[blockKey]);
         if (cdLeft > 0) {
-          return ctx.fail(res, `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(cdLeft)}.`);
+          return failStart(`Перерыв между рекламами: подождите ещё ${fmtCooldownWords(cdLeft)}.`, { category: 'cooldown', blockId });
         }
       } else if ((blockKey === 'sponsor_long' || blockKey === 'sponsor_short' || blockKey === 'sponsor_banner') && actor.teamId) {
         const sp = SPONSORS.find((x) => x.blockKey === blockKey);
         if (sp) {
           const st = ensureSponsorState(db, actor.teamId);
           if (Number(st.views[sp.id] || 0) >= sp.maxViews) {
-            return ctx.fail(res, `Лимит показов у спонсора «${sp.name}» исчерпан (${sp.maxViews}/${sp.maxViews}) в этом 24-часовом цикле.`);
+            return failStart(`Лимит показов у спонсора «${sp.name}» исчерпан (${sp.maxViews}/${sp.maxViews}) в этом 24-часовом цикле.`, { category: 'limit', blockId });
           }
           const cdLeft = getCooldownLeftMs(st.lastAdAt[sp.id]);
           if (cdLeft > 0) {
-            return ctx.fail(res, `Перерыв между рекламами у спонсора «${sp.name}»: подождите ещё ${fmtCooldownWords(cdLeft)}.`);
+            return failStart(`Перерыв между рекламами у спонсора «${sp.name}»: подождите ещё ${fmtCooldownWords(cdLeft)}.`, { category: 'cooldown', blockId });
           }
         }
       } else if (blockKey === 'rfs_bonus' && actor.teamId) {
         const st = ensureSponsorState(db, actor.teamId);
         const cdLeft = getCooldownLeftMs(st.lastAdAt.rfs);
         if (cdLeft > 0) {
-          return ctx.fail(res, `Перерыв между рекламами РФС: подождите ещё ${fmtCooldownWords(cdLeft)}.`);
+          return failStart(`Перерыв между рекламами РФС: подождите ещё ${fmtCooldownWords(cdLeft)}.`, { category: 'cooldown', blockId });
         }
       } else if ((NATIONAL_BLOCK_KEYS as readonly string[]).includes(blockKey)) {
         const ntCheck = checkNationalAdAllowed(db, actor.actorKey, blockKey);
-        if (!ntCheck.ok) return ctx.fail(res, ntCheck.error);
+        if (!ntCheck.ok) return failStart(ntCheck.error, { blockId });
       } else if (blockKey === 'friendly_request' || blockKey === 'friendly_accept') {
         const frCd = getFriendlyCooldownSummary(db, actor.actorKey);
         if (frCd.cooldownRemainingMs > 0) {
-          return ctx.fail(res, `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(frCd.cooldownRemainingMs)}.`);
+          return failStart(`Перерыв между рекламами: подождите ещё ${fmtCooldownWords(frCd.cooldownRemainingMs)}.`, { category: 'cooldown', blockId });
         }
       } else if ((NT_FRIENDLY_BLOCK_KEYS as readonly string[]).includes(blockKey)) {
-        if (!actor.teamId) return ctx.fail(res, 'Реклама для матча со сборной доступна только из кабинета клуба.');
+        if (!actor.teamId) {
+          return failStart('Реклама для матча со сборной доступна только из кабинета клуба.', {
+            category: 'other',
+            blockId,
+            userMistake: 'Пользователь запустил рекламу для матча со сборной не из кабинета своего клуба.',
+            howToFix: 'Войдите в кабинет клуба и запускайте просмотр оттуда.',
+          });
+        }
         const ntFrCheck = checkNtFriendlyAdAllowed(db, actor.teamId, blockKey);
-        if (!ntFrCheck.ok) return ctx.fail(res, ntFrCheck.error);
+        if (!ntFrCheck.ok) return failStart(ntFrCheck.error, { blockId });
       } else if (blockKey === 'interview_ask') {
         const ivCheck = checkInterviewAdAllowed(db, actor.actorKey);
-        if (!ivCheck.ok) return ctx.fail(res, ivCheck.error);
+        if (!ivCheck.ok) return failStart(ivCheck.error, { category: 'cooldown', blockId });
       } else if (blockKey === 'transfer_request') {
         const trCheck = checkTransferAdAllowed(db, actor.actorKey);
-        if (!trCheck.ok) return ctx.fail(res, trCheck.error);
+        if (!trCheck.ok) return failStart(trCheck.error, { category: 'cooldown', blockId });
       } else if (blockKey === 'player_talk') {
         if (blockId !== PLAYER_TALK_REQUIRED_BLOCK_ID) {
-          return ctx.fail(res, `Для разговора с игроком требуется рекламный блок #${PLAYER_TALK_REQUIRED_BLOCK_ID} (получен ${blockId}).`);
+          return failStart(`Для разговора с игроком требуется рекламный блок #${PLAYER_TALK_REQUIRED_BLOCK_ID} (получен ${blockId}).`, { category: 'config_block', blockId });
         }
         const ptCheck = checkPlayerTalkAdAllowed(db, actor.actorKey);
-        if (!ptCheck.ok) return ctx.fail(res, ptCheck.error);
+        if (!ptCheck.ok) return failStart(ptCheck.error, { category: 'cooldown', blockId });
         const targetPid = String(req.body?.playerId || '').trim();
         if (targetPid && actor.teamId) {
           const seq = Math.max(1, Number(db.settings?.transferWindow?.windowSeq || 1));
           const winId = String(db.settings?.transferWindow?.windowId || `${ctx.S()}_w${seq}`);
           if (db.playerTalks?.[winId]?.[`${actor.teamId}:${targetPid}`]) {
-            return ctx.fail(res, 'Вы уже разговаривали с этим игроком в текущее трансферное окно.');
+            return failStart('Вы уже разговаривали с этим игроком в текущее трансферное окно.', {
+              category: 'limit',
+              blockId,
+              userMistake: 'Пользователь пытался поговорить с игроком повторно в этом же трансферном окне (разрешено 1 раз за ТО).',
+              howToFix: 'С этим игроком уже была беседа — выберите другого игрока или дождитесь следующего трансферного окна.',
+            });
           }
         }
       }
     }
     if (blockKey === 'player_talk' && blockId !== PLAYER_TALK_REQUIRED_BLOCK_ID) {
-      return ctx.fail(res, `Неверный ID рекламного блока для разговора с игроком: ожидается ${PLAYER_TALK_REQUIRED_BLOCK_ID}.`);
+      return failStart(`Неверный ID рекламного блока для разговора с игроком: ожидается ${PLAYER_TALK_REQUIRED_BLOCK_ID}.`, { category: 'config_block', blockId });
     }
 
     const minWatchMs = blockId.toLowerCase().startsWith('int-')
@@ -3813,25 +4176,42 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const token = String(req.body?.sessionToken || '').trim();
     const reason = String(req.body?.reason || '').trim();
     const detail = String(req.body?.detail || '').trim();
+    const afterError = req.body?.afterError === true;
     if (!token) return res.json({ ok: 1 });
     const s = adSessions.get(token);
     if (s && !s.consumed) {
       const actor = resolveActor(req);
       if (s.actorKey === actor.actorKey || (req.me?.role === 'admin' && s.actorKey.startsWith('admin:'))) {
-        const isErr = reason === 'error' || reason === 'no_ad' || reason === 'sdk_error';
-        const cnt = getMemBlockCounter(s.blockKey);
-        if (isErr) cnt.errors += 1;
-        else cnt.cancels += 1;
-        if (detail) bumpErrorReason(detail);
-        pushAdEvent(ctx, {
-          type: isErr ? 'error' : 'cancel',
-          blockKey: s.blockKey,
-          blockId: s.blockId,
-          actorKey: s.actorKey,
-          tgId: s.tgId,
-          durationMs: Date.now() - s.startedAt,
-          detail: detail || (reason === 'skip' ? 'Пользователь пропустил / закрыл рекламу' : 'Показ отменён'),
-        });
+        if (!afterError) {
+          const isErr = reason === 'error' || reason === 'no_ad' || reason === 'sdk_error' || reason === 'no_click';
+          const cnt = getMemBlockCounter(s.blockKey);
+          if (isErr) cnt.errors += 1;
+          else cnt.cancels += 1;
+          const msg = detail || (reason === 'skip' ? 'Пользователь пропустил / закрыл рекламу' : 'Показ отменён');
+          if (msg) bumpErrorReason(msg);
+          const durationMs = Date.now() - s.startedAt;
+          pushAdEvent(ctx, {
+            type: isErr ? 'error' : 'cancel',
+            blockKey: s.blockKey,
+            blockId: s.blockId,
+            actorKey: s.actorKey,
+            tgId: s.tgId,
+            durationMs,
+            detail: msg,
+          });
+          recordAdFailure(ctx, {
+            stage: 'sdk',
+            reasonCode: reason,
+            blockKey: s.blockKey,
+            blockId: s.blockId,
+            actorKey: s.actorKey,
+            tgId: s.tgId,
+            durationMs,
+            requiresClick: s.requiresClick,
+            clicked: s.clicked,
+            detail: msg,
+          });
+        }
         if (s.blockKey === 'player_talk' && !s.isAdminTest && (reason === 'skip' || reason === 'no_click')) {
           const db = ctx.getDb();
           recordPlayerTalkAdCooldown(db, s.actorKey);
@@ -3847,21 +4227,36 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const blockKey = String(req.body?.blockKey || '').trim().slice(0, 64);
     const blockId = String(req.body?.blockId || '').trim().slice(0, 64);
     const kind = String(req.body?.kind || 'error').trim();
+    const reasonCode = String(req.body?.reasonCode || '').trim().slice(0, 48);
     const detail = String(req.body?.detail || '').trim().slice(0, 220);
+    const sessionToken = String(req.body?.sessionToken || '').trim();
+    const s = sessionToken ? adSessions.get(sessionToken) : undefined;
     const actor = resolveActor(req);
     const hints = extractTgHintsFromReq(ctx, req);
-    const tgId = String(hints.tgId || '').replace(/[^0-9]/g, '');
+    const tgId = String(hints.tgId || s?.tgId || '').replace(/[^0-9]/g, '');
     if (detail) {
-      const cnt = getMemBlockCounter(blockKey || '__unknown__');
+      const cnt = getMemBlockCounter(blockKey || s?.blockKey || '__unknown__');
       if (kind === 'cancel' || kind === 'skip') cnt.cancels += 1;
       else cnt.errors += 1;
       bumpErrorReason(detail);
       pushAdEvent(ctx, {
         type: kind === 'cancel' || kind === 'skip' ? 'cancel' : 'error',
-        blockKey,
-        blockId,
+        blockKey: blockKey || s?.blockKey || '',
+        blockId: blockId || s?.blockId || '',
         actorKey: actor.actorKey,
         tgId,
+        detail,
+      });
+      recordAdFailure(ctx, {
+        stage: 'sdk',
+        reasonCode: reasonCode || kind,
+        blockKey: blockKey || s?.blockKey || '',
+        blockId: blockId || s?.blockId || '',
+        actorKey: actor.actorKey,
+        tgId,
+        tgUsername: hints.username,
+        durationMs: s ? Date.now() - s.startedAt : undefined,
+        requiresClick: s?.requiresClick,
         detail,
       });
     }
@@ -3873,25 +4268,75 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const db = ctx.getDb();
     const token = String(req.body?.sessionToken || '').trim();
     const s = adSessions.get(token);
-    if (!s) return ctx.fail(res, 'Рекламная сессия не найдена или уже закрыта.');
     const actor = resolveActor(req);
+    const hints = extractTgHintsFromReq(ctx, req);
+    const fallbackTgId = String(hints.tgId || '').replace(/[^0-9]/g, '');
+
+    if (!s) {
+      const err = 'Рекламная сессия не найдена или уже закрыта.';
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'session_proof',
+        actorKey: actor.actorKey,
+        tgId: fallbackTgId,
+        tgUsername: hints.username,
+        detail: err,
+      });
+      return ctx.fail(res, err);
+    }
+
+    const durationMs = Date.now() - s.startedAt;
     const adminClubBridge =
       req.me?.role === 'admin' &&
       ((s.actorKey.startsWith('admin:') && actor.actorKey.startsWith('club:')) ||
         (s.actorKey.startsWith('club:') && actor.actorKey.startsWith('admin:')));
     if (s.actorKey !== actor.actorKey && !adminClubBridge) {
-      return ctx.fail(res, 'Сессия не принадлежит текущему пользователю.');
+      const err = 'Сессия не принадлежит текущему пользователю.';
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'session_proof',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: actor.actorKey,
+        tgId: fallbackTgId || s.tgId,
+        tgUsername: hints.username,
+        durationMs,
+        detail: `${err} (сессия ${s.actorKey}, запрос ${actor.actorKey})`,
+      });
+      return ctx.fail(res, err);
     }
     if (s.consumed || s.verified) {
-      return ctx.fail(res, 'Эта рекламная сессия уже использована. Запустите просмотр заново.');
+      const err = 'Эта рекламная сессия уже использована. Запустите просмотр заново.';
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'session_proof',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        detail: err,
+      });
+      return ctx.fail(res, err);
     }
 
-    const now = Date.now();
-    const durationMs = now - s.startedAt;
     if (durationMs > 15 * 60 * 1000) {
+      const err = 'Истекло время рекламной сессии (>15 мин)';
       getMemBlockCounter(s.blockKey).errors += 1;
-      bumpErrorReason('Истекло время рекламной сессии (>15 мин)');
-      pushAdEvent(ctx, { type: 'error', blockKey: s.blockKey, blockId: s.blockId, actorKey: s.actorKey, tgId: s.tgId, durationMs, detail: 'Истекло время рекламной сессии (>15 мин)' });
+      bumpErrorReason(err);
+      pushAdEvent(ctx, { type: 'error', blockKey: s.blockKey, blockId: s.blockId, actorKey: s.actorKey, tgId: s.tgId, durationMs, detail: err });
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'session_proof',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        detail: err,
+      });
       adSessions.delete(token);
       return ctx.fail(res, 'Срок действия рекламной сессии истёк.');
     }
@@ -3899,8 +4344,20 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const def = ADSGRAM_BLOCKS.find((b) => b.key === s.blockKey);
     const currentBlockId = String(getAdsgramBlocks(db)[s.blockKey] || '').trim();
     if (!isConfiguredAdsgramBlockId(def, s.blockId) || currentBlockId !== s.blockId) {
+      const err = 'Рекламный блок Adsgram не настроен или был изменён.';
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'config_block',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        detail: `${err} (ожидался ${currentBlockId || '—'})`,
+      });
       adSessions.delete(token);
-      return ctx.fail(res, 'Рекламный блок Adsgram не настроен или был изменён.');
+      return ctx.fail(res, err);
     }
 
     const sdkCompleted = req.body?.sdkCompleted === true;
@@ -3911,6 +4368,17 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
       getMemBlockCounter(s.blockKey).errors += 1;
       bumpErrorReason(errMsg);
       pushAdEvent(ctx, { type: 'error', blockKey: s.blockKey, blockId: s.blockId, actorKey: s.actorKey, tgId: s.tgId, durationMs, detail: errMsg });
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        reasonCode: 'skip',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        detail: errMsg,
+      });
       adSessions.delete(token);
       return ctx.fail(res, errMsg);
     }
@@ -3920,14 +4388,38 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
       getMemBlockCounter(s.blockKey).errors += 1;
       bumpErrorReason('Слишком быстрое завершение показа');
       pushAdEvent(ctx, { type: 'error', blockKey: s.blockKey, blockId: s.blockId, actorKey: s.actorKey, tgId: s.tgId, durationMs, detail: fastMsg });
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'too_fast',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        minWatchMs: s.minWatchMs,
+        detail: fastMsg,
+      });
       adSessions.delete(token);
       return ctx.fail(res, 'Слишком быстрое завершение показа — реклама не была просмотрена полностью.');
     }
 
     const clicked = req.body?.clicked === true;
     if (s.blockKey === 'player_talk' && s.blockId !== PLAYER_TALK_REQUIRED_BLOCK_ID) {
+      const err = `Неверный ID рекламного блока Adsgram: ожидается ${PLAYER_TALK_REQUIRED_BLOCK_ID}.`;
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'config_block',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        detail: err,
+      });
       adSessions.delete(token);
-      return ctx.fail(res, `Неверный ID рекламного блока Adsgram: ожидается ${PLAYER_TALK_REQUIRED_BLOCK_ID}.`);
+      return ctx.fail(res, err);
     }
     if (s.requiresClick && !clicked) {
       if (s.blockKey === 'player_talk' && !s.isAdminTest) {
@@ -3937,6 +4429,19 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
       getMemBlockCounter(s.blockKey).errors += 1;
       bumpErrorReason(s.blockKey === 'player_talk' ? 'Просмотр блока 61793 без клика' : 'Не завершён клик/показ рекламного предложения');
       pushAdEvent(ctx, { type: 'error', blockKey: s.blockKey, blockId: s.blockId, actorKey: s.actorKey, tgId: s.tgId, durationMs, detail: 'Не зафиксирован обязательный клик по рекламе' });
+      recordAdFailure(ctx, {
+        stage: 'complete',
+        category: 'no_click',
+        blockKey: s.blockKey,
+        blockId: s.blockId,
+        actorKey: s.actorKey,
+        tgId: s.tgId || fallbackTgId,
+        tgUsername: hints.username,
+        durationMs,
+        requiresClick: true,
+        clicked: false,
+        detail: s.blockKey === 'player_talk' ? 'Просмотр блока #61793 без обязательного клика' : 'Не зафиксирован обязательный клик по рекламе',
+      });
       adSessions.delete(token);
       return ctx.fail(
         res,
@@ -3959,6 +4464,17 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
         getMemBlockCounter(s.blockKey).errors += 1;
         bumpErrorReason('S2S Reward callback от Adsgram не поступил за 3с');
         pushAdEvent(ctx, { type: 's2s_fail', blockKey: s.blockKey, blockId: s.blockId, actorKey: s.actorKey, tgId: s.tgId, durationMs, detail: 'S2S Reward callback не поступил в течение 3 сек — просмотр отклонён строгим режимом' });
+        recordAdFailure(ctx, {
+          stage: 'complete',
+          category: 's2s_fail',
+          blockKey: s.blockKey,
+          blockId: s.blockId,
+          actorKey: s.actorKey,
+          tgId: s.tgId || fallbackTgId,
+          tgUsername: hints.username,
+          durationMs,
+          detail: 'S2S Reward callback от Adsgram не поступил в течение 3 сек (строгий режим)',
+        });
         adSessions.delete(token);
         return ctx.fail(
           res,
@@ -3970,6 +4486,17 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     if (s.blockKey === 'transfer_request' && !s.isAdminTest) {
       const trCd = checkTransferAdAllowed(db, s.actorKey);
       if (!trCd.ok) {
+        recordAdFailure(ctx, {
+          stage: 'complete',
+          category: 'cooldown',
+          blockKey: s.blockKey,
+          blockId: s.blockId,
+          actorKey: s.actorKey,
+          tgId: s.tgId || fallbackTgId,
+          tgUsername: hints.username,
+          durationMs,
+          detail: trCd.error,
+        });
         adSessions.delete(token);
         return ctx.fail(res, trCd.error);
       }
@@ -3977,6 +4504,17 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     if (s.blockKey === 'player_talk' && !s.isAdminTest) {
       const ptCd = checkPlayerTalkAdAllowed(db, s.actorKey);
       if (!ptCd.ok) {
+        recordAdFailure(ctx, {
+          stage: 'complete',
+          category: 'cooldown',
+          blockKey: s.blockKey,
+          blockId: s.blockId,
+          actorKey: s.actorKey,
+          tgId: s.tgId || fallbackTgId,
+          tgUsername: hints.username,
+          durationMs,
+          detail: ptCd.error,
+        });
         adSessions.delete(token);
         return ctx.fail(res, ptCd.error);
       }
@@ -4067,11 +4605,15 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const st = ensureSponsorState(db, req.tid);
     const currentViews = Number(st.views[sp.id] || 0);
     if (currentViews >= sp.maxViews) {
-      return ctx.fail(res, `Лимит показов у спонсора «${sp.name}» исчерпан (${sp.maxViews}/${sp.maxViews}) в этом 24-часовом цикле.`);
+      const err = `Лимит показов у спонсора «${sp.name}» исчерпан (${sp.maxViews}/${sp.maxViews}) в этом 24-часовом цикле.`;
+      recordAdFailure(ctx, { stage: 'credit', category: 'limit', blockKey: sp.blockKey, actorKey: actor.actorKey, detail: err });
+      return ctx.fail(res, err);
     }
     const spCdLeft = getCooldownLeftMs(st.lastAdAt[sp.id]);
     if (spCdLeft > 0) {
-      return ctx.fail(res, `Перерыв между рекламами у спонсора «${sp.name}»: подождите ещё ${fmtCooldownWords(spCdLeft)}.`);
+      const err = `Перерыв между рекламами у спонсора «${sp.name}»: подождите ещё ${fmtCooldownWords(spCdLeft)}.`;
+      recordAdFailure(ctx, { stage: 'credit', category: 'cooldown', blockKey: sp.blockKey, actorKey: actor.actorKey, detail: err });
+      return ctx.fail(res, err);
     }
     const v = verifyAndConsumeAdProof(req.body?.adProof, sp.blockKey, actor.actorKey, false, req.me?.role);
     if (!v.ok) return ctx.fail(res, v.error);
@@ -4087,14 +4629,20 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const st = ensureSponsorState(db, req.tid);
     const totalViews = SPONSORS.reduce((acc, s) => acc + Math.min(s.maxViews, Number(st.views[s.id] || 0)), 0);
     if (totalViews < RFS_REQUIRED_VIEWS) {
-      return ctx.fail(res, `Сначала нужно просмотреть все ${RFS_REQUIRED_VIEWS} реклам у спонсоров (сейчас ${totalViews}/${RFS_REQUIRED_VIEWS}).`);
+      const err = `Сначала нужно просмотреть все ${RFS_REQUIRED_VIEWS} реклам у спонсоров (сейчас ${totalViews}/${RFS_REQUIRED_VIEWS}).`;
+      recordAdFailure(ctx, { stage: 'credit', category: 'other', blockKey: 'rfs_bonus', actorKey: actor.actorKey, detail: err, userMistake: err, howToFix: `Досмотрите все ${RFS_REQUIRED_VIEWS} реклам у 3 спонсоров перед получением бонуса РФС.` });
+      return ctx.fail(res, err);
     }
     if (Number(st.rfsExtraViews || 0) >= 30) {
-      return ctx.fail(res, 'Достигнут лимит блока Adsgram для бонуса РФС (30/30). Дождитесь 24-часового сброса.');
+      const err = 'Достигнут лимит блока Adsgram для бонуса РФС (30/30). Дождитесь 24-часового сброса.';
+      recordAdFailure(ctx, { stage: 'credit', category: 'limit', blockKey: 'rfs_bonus', actorKey: actor.actorKey, detail: err });
+      return ctx.fail(res, err);
     }
     const rfsCdLeft = getCooldownLeftMs(st.lastAdAt.rfs);
     if (rfsCdLeft > 0) {
-      return ctx.fail(res, `Перерыв между рекламами РФС: подождите ещё ${fmtCooldownWords(rfsCdLeft)}.`);
+      const err = `Перерыв между рекламами РФС: подождите ещё ${fmtCooldownWords(rfsCdLeft)}.`;
+      recordAdFailure(ctx, { stage: 'credit', category: 'cooldown', blockKey: 'rfs_bonus', actorKey: actor.actorKey, detail: err });
+      return ctx.fail(res, err);
     }
     const v = verifyAndConsumeAdProof(req.body?.adProof, 'rfs_bonus', actor.actorKey, false, req.me?.role);
     if (!v.ok) return ctx.fail(res, v.error);
@@ -4477,18 +5025,25 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const blockKey = String(req.body?.blockKey || '').trim() as 'coins_short' | 'coins_banner' | 'coins_long';
     const rewardMap: Record<string, number> = { coins_short: 1, coins_banner: 2, coins_long: 3 };
     const reward = rewardMap[blockKey];
-    if (!reward) return ctx.fail(res, 'Неверный тип рекламы для получения монет');
-
     const actor = resolveActor(req);
+    if (!reward) {
+      recordAdFailure(ctx, { stage: 'credit', category: 'config_block', blockKey, actorKey: actor.actorKey, detail: 'Неверный тип рекламы для получения монет' });
+      return ctx.fail(res, 'Неверный тип рекламы для получения монет');
+    }
+
     const wallet = ensureWallet(db, actor.actorKey);
     const maxViews = PREDICTION_AD_MAX_PER_CYCLE;
     const cur = Number(wallet.adCounts[blockKey] || 0);
     if (cur >= maxViews) {
-      return ctx.fail(res, `Достигнут лимит рекламного блока (${maxViews}/${maxViews} за 24 часа). Выберите другой формат или дождитесь сброса.`);
+      const err = `Достигнут лимит рекламного блока (${maxViews}/${maxViews} за 24 часа). Выберите другой формат или дождитесь сброса.`;
+      recordAdFailure(ctx, { stage: 'credit', category: 'limit', blockKey, actorKey: actor.actorKey, detail: err });
+      return ctx.fail(res, err);
     }
     const cdLeft = getCooldownLeftMs(wallet.lastAdAt[blockKey]);
     if (cdLeft > 0) {
-      return ctx.fail(res, `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(cdLeft)}.`);
+      const err = `Перерыв между рекламами: подождите ещё ${fmtCooldownWords(cdLeft)}.`;
+      recordAdFailure(ctx, { stage: 'credit', category: 'cooldown', blockKey, actorKey: actor.actorKey, detail: err });
+      return ctx.fail(res, err);
     }
 
     const v = verifyAndConsumeAdProof(req.body?.adProof, blockKey, actor.actorKey, false);
@@ -4785,10 +5340,18 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const nt = ctx.ensureNationalTeam(teamType);
     const pid = String(req.body?.pid || '').trim();
     const note = ctx.cleanTxt(req.body?.note, 180);
+    const actor = resolveActor(req);
+    const adBlockKey = teamType === 'u21' ? 'nt_u21_propose_player' : 'nt_propose_player';
+    const failPostAd = (msg: string, category: AdErrorCategory = 'other') => {
+      if (req.body?.adProof) {
+        recordAdFailure(ctx, { stage: 'credit', category, blockKey: adBlockKey, actorKey: actor.actorKey, detail: msg });
+      }
+      return ctx.fail(res, msg);
+    };
     const p = ctx.player(pid);
-    if (!p) return ctx.fail(res, 'Игрок не найден');
+    if (!p) return failPostAd('Игрок не найден');
     if (req.me?.role !== 'admin' && p.teamId !== req.tid) {
-      return ctx.fail(res, 'Предложить в сборную можно только игрока своего клуба.');
+      return failPostAd('Предложить в сборную можно только игрока своего клуба.');
     }
     const rawNat = String(p.nation || p.nationality || p.nat || p.country || 'Россия').trim().toLowerCase();
     const hasRus = rawNat === '' || rawNat.includes('россия') || rawNat === 'rus' || rawNat === 'russia';
@@ -4797,25 +5360,26 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
       (p.otherNationalTeam && String(p.otherNationalTeam).trim().toLowerCase() !== 'россия')
     );
     if (!hasRus || hasOtherCap) {
-      return ctx.fail(res, 'В сборную России можно предложить только игрока с российским гражданством, не заигранного за другую сборную.');
+      return failPostAd('В сборную России можно предложить только игрока с российским гражданством, не заигранного за другую сборную.');
     }
     if (teamType === 'u21') {
       const pAge = ctx.ageOfPlayer ? ctx.ageOfPlayer(p) : (p.age != null ? Number(p.age) : null);
       if (pAge === null || pAge > 21) {
-        return ctx.fail(res, `В молодёжную сборную России U21 можно предложить только игрока до 21 года включительно (сейчас ${pAge ?? '?'} л.).`);
+        return failPostAd(`В молодёжную сборную России U21 можно предложить только игрока до 21 года включительно (сейчас ${pAge ?? '?'} л.).`);
       }
     }
 
-    const actor = resolveActor(req);
     const { playerProposals } = getNationalProposals(nt.current);
     const existing = playerProposals.find((x) => x.pid === pid);
     if (existing) {
-      return ctx.fail(res, 'Этот игрок уже предложен на текущий сбор — вы можете поддержать его голосом.');
+      return failPostAd('Этот игрок уже предложен на текущий сбор — вы можете поддержать его голосом.');
     }
 
-    const adBlockKey = teamType === 'u21' ? 'nt_u21_propose_player' : 'nt_propose_player';
     const ntCheck = checkNationalAdAllowed(db, actor.actorKey, adBlockKey);
-    if (!ntCheck.ok) return ctx.fail(res, ntCheck.error);
+    if (!ntCheck.ok) {
+      recordAdFailure(ctx, { stage: 'credit', blockKey: adBlockKey, actorKey: actor.actorKey, detail: ntCheck.error });
+      return ctx.fail(res, ntCheck.error);
+    }
 
     const v = verifyAndConsumeAdProof(req.body?.adProof, adBlockKey, actor.actorKey, false);
     if (!v.ok) return ctx.fail(res, v.error);
@@ -4848,17 +5412,26 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const nt = ctx.ensureNationalTeam(teamType);
     const pid = String(req.body?.pid || '').trim();
     const actor = resolveActor(req);
+    const adBlockKey = teamType === 'u21' ? 'nt_u21_vote_player' : 'nt_vote_player';
+    const failPostAd = (msg: string) => {
+      if (req.body?.adProof) {
+        recordAdFailure(ctx, { stage: 'credit', category: 'other', blockKey: adBlockKey, actorKey: actor.actorKey, detail: msg });
+      }
+      return ctx.fail(res, msg);
+    };
     const { playerProposals } = getNationalProposals(nt.current);
     const prop = playerProposals.find((x) => x.pid === pid);
-    if (!prop) return ctx.fail(res, 'Кандидат не найден среди предложенных');
+    if (!prop) return failPostAd('Кандидат не найден среди предложенных');
     prop.voters ||= [];
     if (prop.voters.includes(actor.actorKey)) {
-      return ctx.fail(res, 'Вы уже отдали свой голос за этого кандидата в текущем сборе.');
+      return failPostAd('Вы уже отдали свой голос за этого кандидата в текущем сборе.');
     }
 
-    const adBlockKey = teamType === 'u21' ? 'nt_u21_vote_player' : 'nt_vote_player';
     const ntCheck = checkNationalAdAllowed(db, actor.actorKey, adBlockKey);
-    if (!ntCheck.ok) return ctx.fail(res, ntCheck.error);
+    if (!ntCheck.ok) {
+      recordAdFailure(ctx, { stage: 'credit', blockKey: adBlockKey, actorKey: actor.actorKey, detail: ntCheck.error });
+      return ctx.fail(res, ntCheck.error);
+    }
 
     const v = verifyAndConsumeAdProof(req.body?.adProof, adBlockKey, actor.actorKey, false);
     if (!v.ok) return ctx.fail(res, v.error);
@@ -4881,27 +5454,36 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const nt = ctx.ensureNationalTeam(teamType);
     const opponent = ctx.cleanTxt(req.body?.opponent, 60);
     const comment = ctx.cleanTxt(req.body?.comment, 160);
-    if (opponent.length < 2) return ctx.fail(res, 'Укажите название сборной-соперника');
+    const actor = resolveActor(req);
+    const adBlockKey = teamType === 'u21' ? 'nt_u21_propose_opp' : 'nt_propose_opp';
+    const failPostAd = (msg: string) => {
+      if (req.body?.adProof) {
+        recordAdFailure(ctx, { stage: 'credit', category: 'other', blockKey: adBlockKey, actorKey: actor.actorKey, detail: msg });
+      }
+      return ctx.fail(res, msg);
+    };
+    if (opponent.length < 2) return failPostAd('Укажите название сборной-соперника');
 
     const oppLow = opponent.toLowerCase();
     const isU21Opp = /\bu21\b|u-21|молод[её]ж/i.test(oppLow);
     const isRussiaBase = /^(?:сборная\s+)?(?:основная\s+сборная\s+)?(?:росси[ия]|рф)(?:\s+(?:основн\S*|взросл\S*))?$/i.test(oppLow);
     if (teamType === 'main' && isRussiaBase && !isU21Opp) {
-      return ctx.fail(res, 'Основная сборная не может сыграть сама с собой — выберите другую страну или «Россия U21».');
+      return failPostAd('Основная сборная не может сыграть сама с собой — выберите другую страну или «Россия U21».');
     }
     if (teamType === 'u21' && isU21Opp && /росси|рф/i.test(oppLow)) {
-      return ctx.fail(res, 'Сборная U21 не может сыграть сама с собой — выберите другую сборную или «Россия» (основную).');
+      return failPostAd('Сборная U21 не может сыграть сама с собой — выберите другую сборную или «Россия» (основную).');
     }
 
-    const actor = resolveActor(req);
     const { opponentProposals } = getNationalProposals(nt.current);
     if (opponentProposals.some((x) => x.opponent.toLowerCase() === oppLow)) {
-      return ctx.fail(res, `Сборная «${opponent}» уже есть в списке — проголосуйте за готовый вариант!`);
+      return failPostAd(`Сборная «${opponent}» уже есть в списке — проголосуйте за готовый вариант!`);
     }
 
-    const adBlockKey = teamType === 'u21' ? 'nt_u21_propose_opp' : 'nt_propose_opp';
     const ntCheck = checkNationalAdAllowed(db, actor.actorKey, adBlockKey);
-    if (!ntCheck.ok) return ctx.fail(res, ntCheck.error);
+    if (!ntCheck.ok) {
+      recordAdFailure(ctx, { stage: 'credit', blockKey: adBlockKey, actorKey: actor.actorKey, detail: ntCheck.error });
+      return ctx.fail(res, ntCheck.error);
+    }
 
     const v = verifyAndConsumeAdProof(req.body?.adProof, adBlockKey, actor.actorKey, false);
     if (!v.ok) return ctx.fail(res, v.error);
@@ -4932,17 +5514,26 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     const nt = ctx.ensureNationalTeam(teamType);
     const proposalId = String(req.body?.proposalId || '').trim();
     const actor = resolveActor(req);
+    const adBlockKey = teamType === 'u21' ? 'nt_u21_vote_opp' : 'nt_vote_opp';
+    const failPostAd = (msg: string) => {
+      if (req.body?.adProof) {
+        recordAdFailure(ctx, { stage: 'credit', category: 'other', blockKey: adBlockKey, actorKey: actor.actorKey, detail: msg });
+      }
+      return ctx.fail(res, msg);
+    };
     const { opponentProposals } = getNationalProposals(nt.current);
     const prop = opponentProposals.find((x) => x.id === proposalId);
-    if (!prop) return ctx.fail(res, 'Вариант соперника не найден');
+    if (!prop) return failPostAd('Вариант соперника не найден');
     prop.voters ||= [];
     if (prop.voters.includes(actor.actorKey)) {
-      return ctx.fail(res, `Вы уже голосовали за сборную «${prop.opponent}».`);
+      return failPostAd(`Вы уже голосовали за сборную «${prop.opponent}».`);
     }
 
-    const adBlockKey = teamType === 'u21' ? 'nt_u21_vote_opp' : 'nt_vote_opp';
     const ntCheck = checkNationalAdAllowed(db, actor.actorKey, adBlockKey);
-    if (!ntCheck.ok) return ctx.fail(res, ntCheck.error);
+    if (!ntCheck.ok) {
+      recordAdFailure(ctx, { stage: 'credit', blockKey: adBlockKey, actorKey: actor.actorKey, detail: ntCheck.error });
+      return ctx.fail(res, ntCheck.error);
+    }
 
     const v = verifyAndConsumeAdProof(req.body?.adProof, adBlockKey, actor.actorKey, false);
     if (!v.ok) return ctx.fail(res, v.error);
@@ -5503,7 +6094,56 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
       recentS2S: [...recentSdkS2SRewards].slice(-60).reverse(),
       recentEvents: recentAdEvents.slice(0, 150),
       topErrorReasons,
+      adErrorsCount: getAdErrorLogs(db).length,
     });
+  });
+
+  app.get('/api/admin/ads/errors', ctx.admin, (req, res) => {
+    const db = ctx.getDb();
+    const blocks = getAdsgramBlocks(db);
+    const allErrors = getAdErrorLogs(db);
+    const limit = Math.max(10, Math.min(350, Number(req.query?.limit || 300)));
+    const categoryCounts: Record<string, number> = {};
+    const stageCounts: Record<string, number> = {};
+    const mistakeFreq: Record<string, { count: number; label: string; category: string }> = {};
+
+    for (const item of allErrors) {
+      categoryCounts[item.category] = (categoryCounts[item.category] || 0) + 1;
+      stageCounts[item.stage] = (stageCounts[item.stage] || 0) + 1;
+      const key = item.categoryLabel + ' — ' + item.userMistake;
+      if (!mistakeFreq[key]) {
+        mistakeFreq[key] = { count: 0, label: item.userMistake, category: item.categoryLabel };
+      }
+      mistakeFreq[key].count += 1;
+    }
+
+    const topMistakes = Object.values(mistakeFreq)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+
+    res.json({
+      ok: 1,
+      generatedAt: Date.now(),
+      totalErrors: allErrors.length,
+      categoryCounts,
+      stageCounts,
+      categoryLabels: AD_ERROR_CATEGORY_LABELS,
+      topMistakes,
+      blocks: ADSGRAM_BLOCKS.map((b) => ({
+        key: b.key,
+        label: b.label,
+        blockId: blocks[b.key] || b.defaultBlockId,
+      })),
+      errors: allErrors.slice(0, limit),
+    });
+  });
+
+  app.post('/api/admin/ads/errors/clear', ctx.admin, (_req, res) => {
+    const db = ctx.getDb();
+    if (db) db.adErrorLogs = [];
+    fallbackAdErrorLogs.length = 0;
+    ctx.save();
+    res.json({ ok: 1, message: 'Журнал ошибок рекламы очищен' });
   });
 
   app.post('/api/admin/ads/settings', ctx.admin, (req: any, res) => {

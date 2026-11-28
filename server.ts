@@ -26805,6 +26805,7 @@ app.get("/api/admin/overview", admin, async (req, res) => {
     pendingTransferRequestsCount: (db.transferRequests || []).filter((r) => r.status === "pending").length,
     pendingCoachRequestsCount: (db.coachRequests || []).filter((r) => r.status === "pending").length,
     pendingFriendlyCount: (db.friendlyRequests || []).filter((r) => r.status === "pending" && r.date >= todayMsk()).length,
+    adErrorsCount: Array.isArray(db.adErrorLogs) ? db.adErrorLogs.length : 0,
     transfers: (db.transfers || []).filter((t) => t.status === "pending").map((t) => ({
       ...t,
       pName: player(t.pid)?.name || t.playerName,
